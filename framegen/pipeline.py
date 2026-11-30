@@ -139,6 +139,7 @@ def rate_advice(game_fps: float | None, test: bool, even: bool = False) -> str:
 class Stats:
     proc_interp_ms: list[float] = field(default_factory=list)  # tick processing when we interpolate
     proc_other_ms: list[float] = field(default_factory=list)  # tick processing otherwise
+    gpu_interp_ms: list[float] = field(default_factory=list)  # GPU interpolation time (CUDA events, gpu_out)
     sink_ms: list[float] = field(default_factory=list)  # time spent in display/encode
     queue_ms: list[float] = field(default_factory=list)  # arrival -> processing starts (backlog)
     score_ms: list[float] = field(default_factory=list)  # --score, done after the frame is shown
@@ -236,6 +237,7 @@ class Stats:
         lines += self.delay_tests
         lines[0] += f"  ({n / max(self.wall_s, 1e-9):.1f} ticks/s)"
         rows = (("processing, interp ticks", self.proc_interp_ms), ("processing, other ticks", self.proc_other_ms),
+                ("GPU interp (CUDA events)", self.gpu_interp_ms),
                 ("display/encode", self.sink_ms), ("scoring, after display", self.score_ms),
                 ("queueing (backlog)", self.queue_ms),
                 ("real frame arrival->presented", self.real_delay_ms))
@@ -417,6 +419,31 @@ class Pipeline:
         # A sink that takes CUDA tensors (the GL window with CUDA-GL interop) gets generated frames without a
         # GPU->CPU->GPU round trip; otherwise they're downloaded into pinned memory as before.
         gpu_out = bool(getattr(sink, "gpu", False))
+        cuda_timing = gpu_out and torch.cuda.is_available() and str(getattr(it, "device", "cpu")).startswith("cuda")
+        event_pool: deque[tuple[torch.cuda.Event, torch.cuda.Event]] = deque()
+        pending_gpu_events: deque[tuple[torch.cuda.Event, torch.cuda.Event]] = deque()
+
+        def drain_gpu_events(sync: bool = False) -> None:
+            if sync and pending_gpu_events:
+                pending_gpu_events[-1][1].synchronize()
+            while pending_gpu_events and (sync or pending_gpu_events[0][1].query()):
+                ev_s, ev_e = pending_gpu_events.popleft()
+                st.gpu_interp_ms.append(float(ev_s.elapsed_time(ev_e)))
+                event_pool.append((ev_s, ev_e))
+
+        def interp_timed(s: int, t: float) -> torch.Tensor:
+            if not cuda_timing:
+                return it.interpolate(s, t)
+            ev_s, ev_e = event_pool.popleft() if event_pool else (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            ev_s.record()
+            res = it.interpolate(s, t)
+            ev_e.record()
+            pending_gpu_events.append((ev_s, ev_e))
+            return res
+
         last_proc = 0.0
         unshown: float | None = None  # arrival time of the newest real frame not yet presented as itself
         t_start = time.perf_counter()
@@ -551,6 +578,7 @@ class Pipeline:
                         it.set_steady(STEADY_HUD_THRESHOLD if steady else 0.0)
                     print(f"[pipeline] steady HUD {'ON' if steady else 'OFF'}")
             t0 = time.perf_counter()
+            drain_gpu_events(sync=False)
             st.queue_ms.append((t0 - tick.t_arrival) * 1000)
             if torch.is_tensor(tick.frame):  # already on the GPU (hardware decoder)
                 it.load(tick.frame)
@@ -658,7 +686,7 @@ class Pipeline:
                 if not extra_ok:
                     st.quarter_skipped += 1
                     return False
-                early_cmd = present(self._generated(it.interpolate(slot, t), gpu_out), ov_text)
+                early_cmd = present(self._generated(interp_timed(slot, t), gpu_out), ov_text)
                 st.quarter_shown += 1
                 return True
 
@@ -721,7 +749,7 @@ class Pipeline:
                             frame = pl.a.frame
                         else:
                             slot = self._timed_pair(pl.a, pl.b, slot, in_slot)
-                            frame = self._generated(it.interpolate(slot, pl.t), gpu_out)
+                            frame = self._generated(interp_timed(slot, pl.t), gpu_out)
                         st.uneven_waits += pl.waiting
                         if k < len(phases) - 1:
                             early_cmd = present(frame, ov_text) or early_cmd
@@ -740,7 +768,7 @@ class Pipeline:
                 if timed:
                     pass  # shown above
                 elif action is Action.INTERP:
-                    out = self._generated(it.interpolate(slot, mid_t), gpu_out)
+                    out = self._generated(interp_timed(slot, mid_t), gpu_out)
                     # --score has ground truth only at the midpoint
                     if gt_fn is not None and key_gpu is not None and mid_t == 0.5:
                         to_score = (key_frame, key_content)  # scored once the frame is on screen
@@ -858,6 +886,7 @@ class Pipeline:
                         timeline, in_slot = FrameTimeline(), [-1, -1]  # afresh too: its frames are from before
                         print(f"[pipeline] interpolation {'ON' if enabled else 'OFF'}")
 
+        drain_gpu_events(sync=True)
         st.wall_s = time.perf_counter() - t_start
         return st
 
@@ -889,9 +918,9 @@ class Pipeline:
         return slot
 
     def _generated(self, frame: torch.Tensor, gpu_out: bool):
-        """A generated frame for the sink, waited for (a sync point, so timings are real)."""
+        """A generated frame for the sink. On the GPU path, stay async on the current CUDA stream so
+        VFG/RIFE -> VSR -> GL overlap without a CPU-GPU sync bubble."""
         if gpu_out:
-            torch.cuda.current_stream().synchronize()
             return frame
         self._out_pinned.copy_(frame)  # blocking D2H copy
         return self._out_np
