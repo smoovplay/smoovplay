@@ -4,7 +4,7 @@
 > **Experimental and community-run.** The Linux port comes from contributors. We don't test or support Linux
 > ourselves, so please put "Linux" in the title of an issue about it.
 >
-> Tested on one PC: an RTX 5070 with NVIDIA's 615.78 driver, on KDE Plasma (Wayland). The PS5 was
+> Tested on one PC: an RTX 5070 with NVIDIA's 615.78 and 620.73.04 drivers, on KDE Plasma (Wayland). The PS5 was
 > wired to the router, playing GTA VI. Only the PS5 Remote Play path has been tried. The launcher, capture cards,
 > app windows and AMD/Intel graphics are untested on Linux. Everything runs from a terminal.
 
@@ -20,12 +20,17 @@ All measured on the same PC, from `run.py`'s own end-of-session report.
 
 | | processing per generated frame (p50 / p95) | PS5 frame arriving → on screen (p50 / p95) |
 |---|---|---|
+| PS5, GTA VI, 1080p H.265, 8:49 at `d25ed77`, driver 620.73.04 | 8.9 / 9.2 ms | 16.3 / 19.9 ms |
 | PS5, GTA VI, 1080p H.265, 92 s | 8.9 / 9.3 ms | 20.6 / 36.7 ms |
 | `scripts/frametap_fake.py`, 1080p H.264, 17.7 s | 9.2 / 10.1 ms | 19.4 / 25.6 ms |
 
-Both used RIFE 4.22 lite on TensorRT at 60 fps out. The live session also held chiaki-ng's sound back 24–29 ms to
-meet the picture. Both ran on an earlier revision of the Linux tap, which restructured `frametap.c` where this one
-shims it; the shared memory, futex and Python reader were the same.
+All used RIFE 4.22 lite on TensorRT at 60 fps out. The live sessions also held chiaki-ng's sound back to meet the
+picture (24–29 ms in the 92 s one, 18–36 ms in the 8:49 one). The 92 s and fake runs were on an earlier revision of
+the Linux tap, which restructured `frametap.c` where this one shims it; the shared memory, futex and Python reader
+were the same.
+
+In about 6 minutes of driving within the 8:49 session (from the run's per-tick CSV), processing was 8.9 / 9.1 ms per
+generated frame and no stream frames were lost.
 
 ## Set up
 
