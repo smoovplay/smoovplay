@@ -353,8 +353,9 @@ def main() -> int:
     ap.add_argument("--fill", default=None, choices=BY_KEY["fill"].choices,
                     help="on a screen that isn't 16:9: fit (bars), zoom (crops), stretch or panorama; all of them the same 16:9 picture")
     ap.add_argument("--hdr", default=None, choices=BY_KEY["hdr"].choices,
-                    help="an HDR stream from PS5 Remote Play: off (as before), sdr (tone-mapped to SDR) or hdr10 (HDR "
-                         "output, Experimental: an HDR display with Windows' HDR on). Default: the saved setting")
+                    help="an HDR stream from PS5 Remote Play: auto (hdr10 on a display with Windows' HDR on, sdr on any "
+                         "other), off (as before), sdr (tone-mapped to SDR) or hdr10 (HDR output, Experimental: an HDR "
+                         "display with Windows' HDR on). Default: the saved setting")
     ap.add_argument("--present", default=None, choices=BY_KEY["present"].choices,
                     help="how the window presents: gl = OpenGL's own, dxgi = DXGI flip model (Experimental: less "
                          "delay in a window, G-Sync in a window). Default: the saved setting")
@@ -409,54 +410,6 @@ def main() -> int:
     test = TestMode(a.test_mode) if kind in ("chiaki", "capture", "tap") or (kind == "file" and a.raw) else None
     if a.test_mode and test is None:
         ap.error("--test-mode needs Remote Play, a capture card, the frame tap, or a video file with --raw")
-    if kind == "tap":
-        from framegen.tap import DEFAULT_NAME, open_tap
-        try:  # compressed frames come through the same reader as chiaki-ng's, so they count as "chiaki" from here
-            kind, src = open_tap(a.tap or DEFAULT_NAME, a.chiaki_decoder, wait_s=600, test=test,
-                                 log_path=a.chiaki_log)
-        except (ValueError, TimeoutError) as e:
-            print(f"[tap] {e}", file=sys.stderr)
-            return 1
-        if not src.info.test_mode:  # an app that sends only new pictures: no test mode (as for window capture)
-            test = None
-    elif kind == "chiaki":
-        from framegen.chiaki_tap import NAME, ChiakiSource
-        src = ChiakiSource(a.chiaki_decoder, wait_s=600, log_path=a.chiaki_log or frame_log(a.results),
-                           tap_name=a.chiaki_tap or NAME, test=test)
-    elif kind == "capture":
-        if a.capture is None:
-            ap.error("--source capture needs --capture N (a device) or --capture FILE")
-        if a.capture_size:
-            cw, ch = map(int, a.capture_size.split("x"))
-        else:  # Capture card resolution (the settings are loaded again below, with the command line's overrides)
-            from framegen.settings import CAPTURE_SIZES
-            saved = Settings() if a.settings.lower() == "none" else Settings.load(Path(a.settings))
-            cw, ch = CAPTURE_SIZES[saved.capture_size]
-        print(f"[capture] asking the card for {cw}x{ch}" + ("" if (cw, ch) == (1920, 1080) else
-              " (Capture card resolution: every new frame is drawn at this size, so it costs more than 1080p)"))
-        src = open_capture(a, cw, ch, test)
-    elif kind == "window":
-        if not a.window:
-            ap.error("--source window needs --window APP (python -m framegen.window --list shows the windows)")
-        from framegen.hotkeys import parse_arg
-        try:
-            window_keys = parse_arg(a.window_keys)
-        except ValueError as e:
-            ap.error(f"--window-keys: {e}")
-        from framegen.sources import Clock60
-        from framegen.window import open_window
-        try:
-            src = Clock60(open_window(a.window))  # the app draws when it likes: put it on a 60 Hz beat
-        except RuntimeError as e:
-            print(f"[window] {e}", file=sys.stderr)
-            return 1
-    elif kind == "file" and a.video:
-        src = (FileSource(a.video, a.realtime, a.max_ticks, test=test) if a.raw else
-               Ps5SimSource(a.video, a.realtime, a.hitch, a.noise, a.max_ticks))
-    else:
-        ap.error("give a video file, --capture N or --chiaki")
-    print(f"[run] source: {src.info.name}")
-
     from framegen import displays
     all_monitors = displays.refresh()
     settings = Settings() if a.settings.lower() == "none" else Settings.load(Path(a.settings))
@@ -482,6 +435,56 @@ def main() -> int:
     if a.display and kind != "window" and target_mon is not None and len(all_monitors) > 1:
         print(f"[run] monitor: {target_mon.name} ({target_mon.width}x{target_mon.height} @ {target_mon.hz} Hz"
               + (", HDR" if target_mon.hdr else "") + (", primary" if target_mon.primary else "") + ")")
+    if kind == "tap":
+        from framegen.tap import DEFAULT_NAME, open_tap
+        try:  # compressed frames come through the same reader as chiaki-ng's, so they count as "chiaki" from here
+            kind, src = open_tap(a.tap or DEFAULT_NAME, a.chiaki_decoder, wait_s=600, test=test,
+                                 log_path=a.chiaki_log)
+        except (ValueError, TimeoutError) as e:
+            print(f"[tap] {e}", file=sys.stderr)
+            return 1
+        if not src.info.test_mode:  # an app that sends only new pictures: no test mode (as for window capture)
+            test = None
+    elif kind == "chiaki":
+        from framegen.chiaki_tap import NAME, ChiakiSource
+        if not a.chiaki_tap:  # chiaki-ng itself (tests use another tap): its codec, before it starts a stream
+            from framegen.chiaki_settings import match_codec
+            match_codec(settings.hdr, nvidia=not dml_mode, device=target_mon.device if target_mon is not None else None)
+        src = ChiakiSource(a.chiaki_decoder, wait_s=600, log_path=a.chiaki_log or frame_log(a.results),
+                           tap_name=a.chiaki_tap or NAME, test=test)
+    elif kind == "capture":
+        if a.capture is None:
+            ap.error("--source capture needs --capture N (a device) or --capture FILE")
+        if a.capture_size:
+            cw, ch = map(int, a.capture_size.split("x"))
+        else:  # Capture card resolution, from the settings
+            from framegen.settings import CAPTURE_SIZES
+            cw, ch = CAPTURE_SIZES[settings.capture_size]
+        print(f"[capture] asking the card for {cw}x{ch}" + ("" if (cw, ch) == (1920, 1080) else
+              " (Capture card resolution: every new frame is drawn at this size, so it costs more than 1080p)"))
+        src = open_capture(a, cw, ch, test)
+    elif kind == "window":
+        if not a.window:
+            ap.error("--source window needs --window APP (python -m framegen.window --list shows the windows)")
+        from framegen.hotkeys import parse_arg
+        try:
+            window_keys = parse_arg(a.window_keys)
+        except ValueError as e:
+            ap.error(f"--window-keys: {e}")
+        from framegen.sources import Clock60
+        from framegen.window import open_window
+        try:
+            src = Clock60(open_window(a.window))  # the app draws when it likes: put it on a 60 Hz beat
+        except RuntimeError as e:
+            print(f"[window] {e}", file=sys.stderr)
+            return 1
+    elif kind == "file" and a.video:
+        src = (FileSource(a.video, a.realtime, a.max_ticks, test=test) if a.raw else
+               Ps5SimSource(a.video, a.realtime, a.hitch, a.noise, a.max_ticks))
+    else:
+        ap.error("give a video file, --capture N or --chiaki")
+    print(f"[run] source: {src.info.name}")
+
     # --model: one of the settings' choices, or another RIFE version for testing (not something the menu offers)
     test_model = a.model if a.model is not None and a.model not in BY_KEY["model"].choices else None
     if a.model is not None and test_model is None:
@@ -497,13 +500,14 @@ def main() -> int:
     # HDR (framegen/hdr.py, settings "hdr"): only for a PS5 Remote Play stream in HDR, and only with the setting on;
     # otherwise nothing below changes. hdr_out: what the stream's frames become ("sdr8": tone-mapped to SDR; "pq16":
     # kept HDR10, for HDR output), or None. hdr10[0]: the pipeline carries HDR10 frames (half floats) to the window.
+    # Auto is HDR output on a display with Windows' HDR on, and shown in SDR on any other.
     hdr_out, hdr_why, hdr_peak = None, "", None
     if kind == "chiaki" and settings.hdr != "off" and getattr(src, "hdr_stream", False):
         if dml_mode:
             hdr_why = "SmoovPlay's HDR needs an NVIDIA card for now"
         else:
             hdr_out = "sdr8"
-            if settings.hdr == "hdr10":
+            if settings.hdr in ("hdr10", "auto"):
                 from framegen.dxgi_present import HDR_FORCE, display_hdr
                 shown = display_hdr(device=target_mon.device) if target_mon is not None else display_hdr()
                 if not a.display or a.display_cv or a.out:
@@ -515,6 +519,8 @@ def main() -> int:
                     print("[run] HDR output: HDR10"
                           + (f" to a display that goes to about {hdr_peak:.0f} nits" if hdr_peak else "")
                           + (" (testing: FRAMEGEN_HDR_FORCE)" if HDR_FORCE else ""))
+                elif settings.hdr == "auto":
+                    print("[run] HDR stream: shown in SDR, as this display doesn't have Windows' HDR on")
                 else:
                     print("[run] HDR output: this display doesn't have Windows' HDR on (Settings > System > Display > "
                           "Use HDR), so HDR is shown in SDR")
@@ -654,6 +660,9 @@ def main() -> int:
         unavailable.setdefault("model", "NVIDIA VFG needs an NVIDIA RTX card.")
     choices = {"engine": ("auto", "trt", "torch") if has_trt else ("auto", "torch"),
                "model": tuple(m for m in BY_KEY["model"].choices if m != "vfg" or not vfg_why[0])}
+    from framegen.settings import system_limits
+    for key, why_not in system_limits().items():  # e.g. HDR output without Windows' HDR on
+        choices[key] = tuple(c for c in choices.get(key, BY_KEY[key].choices) if c not in why_not)
     if a.out:
         choices["hz"] = (60,)
         unavailable["hz"] = "90/120 fps can't be recorded with --out yet."

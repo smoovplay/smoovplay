@@ -78,8 +78,13 @@ Any 60 fps gameplay recording works for testing; the examples use `testdata\clip
 `scripts/frametap_fake.py testdata\clip_1080p60.mp4 --native` stands in for a PS5 running a 60 fps game, so test
 mode can be tried without a console.
 
-**HDR** (Experimental: [`framegen/hdr.py`](../framegen/hdr.py), setting `hdr`, `--hdr off|sdr|hdr10`) only changes anything for a
-chiaki-ng stream in HDR (codec H.265 HDR: 10-bit HEVC, PQ, BT.2020) with the setting on. `sdr` tone-maps it to 8-bit
+**HDR** (Experimental: [`framegen/hdr.py`](../framegen/hdr.py), setting `hdr`, `--hdr auto|off|sdr|hdr10`) only changes anything for a
+chiaki-ng stream in HDR (codec H.265 HDR: 10-bit HEVC, PQ, BT.2020) with the setting on (`off` is the default).
+`auto` is `hdr10` on a display with Windows' HDR on and `sdr` on any other, and before chiaki-ng starts,
+[`framegen/chiaki_settings.py`](../framegen/chiaki_settings.py) switches its PS5 codec in the registry from H.265 to
+H.265 HDR with Windows' HDR on on the display SmoovPlay plays on (`sdr` and `hdr10` from H.264 too). It never
+switches it back, as chiaki-ng's settings are shared
+with any separate install; `off` leaves it alone (`FRAMEGEN_CHIAKI_CODEC=0` too). HDR output is greyed out without Windows' HDR on (`settings.system_limits`). `sdr` tone-maps it to 8-bit
 SDR as it's decoded (BT.2390 roll-off, SDR white at 203 nits), so everything after that is unchanged. `hdr10` keeps
 the frames HDR10 as half floats through RIFE and FSR 1 into a 10-bit DXGI swap chain in HDR10's colour space; it
 needs a display with Windows' HDR on, and falls back to `sdr` without one. To try it without a PS5 or an HDR display:
@@ -371,11 +376,14 @@ Timing from a recorded clip, not a live stream, paced at 60 Hz with the OpenGL w
   frames before it are shown. When the graphics card falls behind for a moment, SmoovPlay drops to 60 fps rather
   than add delay.
 - **1080p.** Remote Play arrives at 1080p, so the picture is a little softer than HDMI straight from the console.
-- **HDR** (*Experimental*, Settings → HDR, off by default). For a PS5 streaming in HDR: pick the H.265 HDR codec in
-  chiaki-ng, then turn HDR on. **On, shown in SDR** gives the stream its real colours on any monitor. **On, HDR
-  output** keeps it HDR all the way to a monitor with Windows' HDR on, with Looks and RTX VSR off. A contributor has
-  played a real PS5 HDR stream this way on an HDR monitor, and since 0.3.2 fullscreen keeps Windows' HDR on instead
-  of switching the display to SDR. Instant replay clips are saved in SDR either way.
+- **HDR** (*Experimental*, Settings → HDR, **Off** by default). **Auto** turns it on by itself: with **Use HDR** on
+  in Windows' display settings, it switches chiaki-ng from H.265 to its H.265 HDR codec (H.264 is left alone) and
+  keeps a PS5's HDR all the way to your monitor, with Looks and RTX VSR off. Turn on HDR on the PS5 too (Settings →
+  Screen and Video → Video Output → HDR). On a display without HDR, an HDR stream is fitted to it, and chiaki-ng's
+  codec is left as it is. **On, shown in SDR** always fits HDR to the monitor. **Off** leaves HDR and chiaki-ng's
+  codec alone: if Auto or On set it to H.265 HDR, pick another codec in chiaki-ng, or the picture looks washed out.
+  A contributor has played a real PS5 HDR stream on an HDR monitor, and since 0.3.2 fullscreen keeps Windows' HDR on
+  instead of switching the display to SDR. Instant replay clips are saved in SDR either way.
 - **Some wobble.** HUD text over fast motion, very fast camera turns and thin objects crossing each other can wobble
   a little. Press **I** in the video window to compare with frame generation off.
 - **Sound and picture stay in step.** chiaki-ng plays the sound, and SmoovPlay tells it to hold the sound back
