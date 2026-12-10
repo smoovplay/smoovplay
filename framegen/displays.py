@@ -18,10 +18,13 @@ DEFAULT_MONITOR = "primary"
 # Mutated in place by refresh() so framegen.settings.SPECS, Menu and specs_json() always see the current monitors.
 CHOICES: list[str] = [DEFAULT_MONITOR]
 NAMES: dict[str, str] = {DEFAULT_MONITOR: "Main display"}
-# Off Windows, list_monitors() finds none, so the setting only has "Main display" there: the system's own (#94).
+# With no monitors listed (off Windows and Linux, or on Linux before GLFW has a display to ask) the setting only has
+# "Main display": the system's own (#94).
 NO_MONITORS_HINT = ("Always uses Windows' main display." if sys.platform == "win32" else
-                    "Always uses the main display. Picking another monitor works on Windows only, for now.")
+                    "Always uses the main display. Picking another monitor works on Windows and Linux only, for now.")
 HINTS: dict[str, str] = {DEFAULT_MONITOR: NO_MONITORS_HINT}
+
+_MAIN = "Windows' main display" if sys.platform == "win32" else "the main display"
 
 _GENERIC_NAMES = {"generic pnp monitor", "generic non-pnp monitor"}
 
@@ -269,9 +272,48 @@ def list_monitors() -> list[Monitor]:
     return _disambiguate(found)
 
 
+def list_glfw_monitors() -> list[Monitor]:
+    """Linux: the monitors GLFW sees (its first is the primary one), or [] with no display to ask. `device` holds
+    GLFW's name for it (the connector, e.g. DP-1, on Wayland and X11). It starts and stops GLFW, so it runs before the
+    video window is made (run.py's refresh) and not while one is open."""
+    try:
+        import glfw
+    except ImportError:
+        return []
+    if not glfw.init():
+        return []
+    try:
+        found: list[Monitor] = []
+        for i, mon in enumerate(glfw.get_monitors() or []):
+            mode = glfw.get_video_mode(mon)
+            if mode is None or mode.size.width <= 0 or mode.size.height <= 0:
+                continue
+            raw = glfw.get_monitor_name(mon)
+            device = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else (raw or "")
+            x, y = glfw.get_monitor_pos(mon)
+            w, h = mode.size.width, mode.size.height
+            hz = int(mode.refresh_rate) or 60
+            max_hz = max([hz] + [int(m.refresh_rate) for m in glfw.get_video_modes(mon) or []
+                                 if (m.size.width, m.size.height) == (w, h)])
+            name = _clean_name(device, device, i)
+            found.append(Monitor(id=re.sub(r"[^A-Za-z0-9_-]", "", device) or f"Display{i + 1}", device=device,
+                                 name=name, x=int(x), y=int(y), width=w, height=h, hz=hz, max_hz=max_hz,
+                                 primary=(i == 0)))
+        return _disambiguate(found)
+    finally:
+        glfw.terminate()
+
+
+def discover() -> list[Monitor]:
+    """The connected monitors, from Windows' display APIs or (on Linux) GLFW."""
+    if sys.platform == "win32":
+        return list_monitors()
+    return list_glfw_monitors() if sys.platform.startswith("linux") else []
+
+
 def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
     """Updates `CHOICES`, `NAMES` and `HINTS` in place from connected monitors (or a given list, for tests)."""
-    monitors = list_monitors() if monitors is None else list(monitors)
+    monitors = discover() if monitors is None else list(monitors)
     NAMES.clear()
     HINTS.clear()
     NAMES[DEFAULT_MONITOR] = "Main display"
@@ -280,7 +322,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
         if monitors:
             m = monitors[0]
             HINTS[DEFAULT_MONITOR] = _trim_hint(
-                f"Windows' main display ({m.name}, {m.width}×{m.height} at {m.hz}\u00a0Hz)."
+                f"{_MAIN[0].upper()}{_MAIN[1:]} ({m.name}, {m.width}×{m.height} at {m.hz}\u00a0Hz)."
             )
         else:
             HINTS[DEFAULT_MONITOR] = NO_MONITORS_HINT
@@ -289,7 +331,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
     primary = next((m for m in monitors if m.primary), monitors[0])
     CHOICES[:] = [DEFAULT_MONITOR] + [m.id for m in monitors]
     HINTS[DEFAULT_MONITOR] = _trim_hint(
-        f"Always uses Windows' main display (currently {primary.name}, {primary.width}×{primary.height} "
+        f"Always uses {_MAIN} (currently {primary.name}, {primary.width}×{primary.height} "
         f"at {primary.hz}\u00a0Hz)."
     )
     for m in monitors:
@@ -306,7 +348,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
 def resolve_monitor(choice: str | None, monitors: list[Monitor] | None = None, *,
                     fallback: bool = True) -> Monitor | None:
     """Turns a setting value, device name (DISPLAY1) or monitor name into a connected Monitor."""
-    monitors = list_monitors() if monitors is None else list(monitors)
+    monitors = discover() if monitors is None else list(monitors)
     if not monitors:
         return None
     primary = next((m for m in monitors if m.primary), monitors[0])
@@ -357,7 +399,8 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-refresh()
+# (Off Windows it is run.py's refresh() that asks GLFW: not at import, which settings and the menus do too.)
+refresh(None if sys.platform == "win32" else [])
 
 if __name__ == "__main__":
     sys.exit(main())
