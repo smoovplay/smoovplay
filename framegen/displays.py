@@ -24,7 +24,10 @@ NO_MONITORS_HINT = ("Always uses Windows' main display." if sys.platform == "win
                     "Always uses the main display. Picking another monitor works on Windows and Linux only, for now.")
 HINTS: dict[str, str] = {DEFAULT_MONITOR: NO_MONITORS_HINT}
 
-_MAIN = "Windows' main display" if sys.platform == "win32" else "the main display"
+
+def _main() -> str:
+    return "Windows' main display" if sys.platform == "win32" else "the main display"
+
 
 _GENERIC_NAMES = {"generic pnp monitor", "generic non-pnp monitor"}
 
@@ -322,7 +325,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
         if monitors:
             m = monitors[0]
             HINTS[DEFAULT_MONITOR] = _trim_hint(
-                f"{_MAIN[0].upper()}{_MAIN[1:]} ({m.name}, {m.width}×{m.height} at {m.hz}\u00a0Hz)."
+                f"{_main()[0].upper()}{_main()[1:]} ({m.name}, {m.width}×{m.height} at {m.hz}\u00a0Hz)."
             )
         else:
             HINTS[DEFAULT_MONITOR] = NO_MONITORS_HINT
@@ -331,7 +334,7 @@ def refresh(monitors: list[Monitor] | None = None) -> list[Monitor]:
     primary = next((m for m in monitors if m.primary), monitors[0])
     CHOICES[:] = [DEFAULT_MONITOR] + [m.id for m in monitors]
     HINTS[DEFAULT_MONITOR] = _trim_hint(
-        f"Always uses {_MAIN} (currently {primary.name}, {primary.width}×{primary.height} "
+        f"Always uses {_main()} (currently {primary.name}, {primary.width}×{primary.height} "
         f"at {primary.hz}\u00a0Hz)."
     )
     for m in monitors:
