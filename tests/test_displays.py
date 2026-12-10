@@ -352,3 +352,67 @@ def test_monitor_setting_unused_with_window_capture():
     assert spec.unused_with("window") == "App window capture stays on the monitor the app's window is on."
     for kind in ("chiaki", "capture", "tap", "file", "sim"):
         assert spec.unused_with(kind) is None
+
+
+class _FakeGlfw:
+    """GLFW's monitor calls, for two monitors (the primary one first, as GLFW lists them)."""
+    def __init__(self, init=True):
+        self._init, self.terminated = init, False
+        self.mons = {"a": (b"DP-1", (0, 0), (2560, 1440), 180), "b": ("HDMI-A-1", (2560, 200), (1920, 1080), 60)}
+
+    def init(self):
+        return self._init
+
+    def terminate(self):
+        self.terminated = True
+
+    def get_monitors(self):
+        return list(self.mons)
+
+    def get_monitor_name(self, m):
+        return self.mons[m][0]
+
+    def get_monitor_pos(self, m):
+        return self.mons[m][1]
+
+    def get_video_mode(self, m):
+        _, _, (w, h), hz = self.mons[m]
+        return SimpleNamespace(size=SimpleNamespace(width=w, height=h), refresh_rate=hz)
+
+    def get_video_modes(self, m):
+        _, _, (w, h), hz = self.mons[m]
+        return [self.get_video_mode(m), SimpleNamespace(size=SimpleNamespace(width=w, height=h), refresh_rate=hz * 2),
+                SimpleNamespace(size=SimpleNamespace(width=640, height=480), refresh_rate=500)]
+
+
+def test_linux_lists_the_monitors_glfw_sees(monkeypatch):
+    fake = _FakeGlfw()
+    monkeypatch.setitem(sys.modules, "glfw", fake)
+    monkeypatch.setattr(sys, "platform", "linux")
+    found = displays.discover()
+    assert [(m.id, m.name, m.x, m.y, m.width, m.height, m.hz, m.max_hz, m.primary) for m in found] == [
+        ("DP-1", "DP-1", 0, 0, 2560, 1440, 180, 360, True),
+        ("HDMI-A-1", "HDMI-A-1", 2560, 200, 1920, 1080, 60, 120, False)]
+    assert fake.terminated  # (the video window starts GLFW itself)
+    assert displays.resolve_monitor("HDMI-A-1", found).x == 2560
+    displays.refresh(found)
+    try:
+        assert displays.CHOICES == ["primary", "DP-1", "HDMI-A-1"]
+        assert "Windows" not in " ".join(displays.HINTS.values())
+    finally:
+        displays.refresh([])
+
+
+def test_linux_with_no_display_for_glfw_lists_none(monkeypatch):
+    fake = _FakeGlfw(init=False)
+    monkeypatch.setitem(sys.modules, "glfw", fake)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert displays.discover() == []
+    monkeypatch.setitem(sys.modules, "glfw", None)  # not installed
+    assert displays.discover() == []
+
+
+def test_a_mac_still_lists_none(monkeypatch):
+    monkeypatch.setitem(sys.modules, "glfw", _FakeGlfw())
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert displays.discover() == []
