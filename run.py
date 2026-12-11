@@ -373,7 +373,8 @@ def main() -> int:
     ap.add_argument("--hdr", default=None, choices=BY_KEY["hdr"].choices,
                     help="an HDR stream from PS5 Remote Play: auto (hdr10 on a display with Windows' HDR on, sdr on any "
                          "other), off (as before), sdr (tone-mapped to SDR) or hdr10 (HDR output, Experimental: an HDR "
-                         "display with Windows' HDR on). Default: the saved setting")
+                         "display with Windows' HDR on, or on a Mac one with HDR on in System Settings > Displays). "
+                         "Default: the saved setting")
     ap.add_argument("--present", default=None, choices=BY_KEY["present"].choices,
                     help="how the window presents: gl = OpenGL's own, dxgi = DXGI flip model (Experimental: less "
                          "delay in a window, G-Sync in a window). Default: the saved setting")
@@ -534,15 +535,30 @@ def main() -> int:
     # HDR (framegen/hdr.py, settings "hdr"): only for a PS5 Remote Play stream in HDR, and only with the setting on;
     # otherwise nothing below changes. hdr_out: what the stream's frames become ("sdr8": tone-mapped to SDR; "pq16":
     # kept HDR10, for HDR output), or None. hdr10[0]: the pipeline carries HDR10 frames (half floats) to the window.
-    # Auto is HDR output on a display with Windows' HDR on, and shown in SDR on any other.
+    # Auto is HDR output on a display with Windows' HDR on, and shown in SDR on any other. On a Mac HDR output goes
+    # through EDR (framegen/edr_present.py), on a display that can go past SDR white: one with HDR on in System
+    # Settings, or a Mac's own XDR display. macOS fits the picture to the display, so no peak is given.
     hdr_out, hdr_why, hdr_peak = None, "", None
     if kind == "chiaki" and settings.hdr != "off" and getattr(src, "hdr_stream", False):
         if dml_mode:
             hdr_why = "SmoovPlay's HDR needs an NVIDIA card for now"
         elif mac_mode:
-            hdr_out = "sdr8"  # HDR output goes through a DXGI swap chain, which only Windows has
-            if settings.hdr == "hdr10":
-                print("[run] HDR output isn't on a Mac yet, so HDR is shown in SDR")
+            hdr_out = "sdr8"
+            if settings.hdr in ("hdr10", "auto"):
+                from framegen.edr_present import HDR_FORCE, display_edr
+                shown = display_edr()
+                if not a.display or a.display_cv or a.out:
+                    print("[run] HDR output needs the video window; showing HDR in SDR")
+                elif HDR_FORCE or (shown is not None and shown["hdr"]):
+                    hdr_out = "pq16"
+                    print(f"[run] HDR output: HDR10 through EDR, to a display that goes "
+                          f"{shown['headroom'] if shown else 1.0:.1f}x past SDR white"
+                          + (" (testing: FRAMEGEN_HDR_FORCE)" if HDR_FORCE else ""))
+                elif settings.hdr == "auto":
+                    print("[run] HDR stream: shown in SDR, as this display doesn't have HDR on")
+                else:
+                    print("[run] HDR output: this display doesn't have HDR on (System Settings > Displays > High "
+                          "Dynamic Range), so HDR is shown in SDR")
         else:
             hdr_out = "sdr8"
             if settings.hdr in ("hdr10", "auto"):
@@ -695,7 +711,8 @@ def main() -> int:
         unavailable["present"] = "On a Mac, the window always presents through OpenGL."
         unavailable["minimize_chiaki"] = "Not on a Mac yet: chiaki-ng's window stays where it is."
     hdr10_rows = {k: "Not with HDR output yet." for k in ("look_on", "look", "look_clips")}
-    hdr10_rows["present"] = "HDR output always uses the low-delay presentation."
+    hdr10_rows["present"] = ("On a Mac, HDR output presents through Metal." if mac_mode else
+                             "HDR output always uses the low-delay presentation.")
     if hdr10[0]:
         unavailable.update(hdr10_rows)
     if a.scale is not None:
@@ -728,6 +745,10 @@ def main() -> int:
             unavailable.pop(k, None)
             if window is not None:
                 window.unavailable.pop(k, None)
+        if mac_mode:  # the usual window after all
+            unavailable["present"] = "On a Mac, the window always presents through OpenGL."
+            if window is not None:
+                window.unavailable["present"] = unavailable["present"]
         if getattr(window, "keep_hdr", False):  # on 8-bit DXGI instead, as Windows' HDR is on: "present" stays fixed
             window.note_presentation()
             unavailable["present"] = window.unavailable["present"]

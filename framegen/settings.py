@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -233,6 +234,7 @@ SPECS: tuple[Spec, ...] = (
                  "speed": "Each step up asks more of the GPU."}),
     # framegen/hdr.py. Off by default, and then nothing changes: an HDR stream comes out washed out, and SmoovPlay says
     # so. "hdr10" needs the DXGI presentation (NVIDIA) and Windows' HDR; without them run.py uses "sdr" for the session.
+    # On a Mac it needs a display that can go past SDR white (framegen/edr_present.py).
     Spec("hdr", "HDR", ("auto", "off", "sdr", "hdr10"), "off",
          {"auto": "Auto", "off": "Off", "sdr": "On, shown in SDR", "hdr10": "On, HDR output"}, live=False,
          group="Picture", experimental=True,
@@ -503,13 +505,23 @@ class Settings:
 
 
 HDR10_NEEDS = "Needs a display with Use HDR on in Windows' display settings."
+HDR10_NEEDS_MAC = "Needs a display with High Dynamic Range on in System Settings > Displays."
 
 
 def system_limits() -> dict:
     """Choices this PC can't use as it is now, with why: {key: {value: reason}}. The launcher's Settings page greys
     them out (from python -m framegen.settings), and so does the video window's menu (run.py). Only what's quick to
-    tell: HDR output needs the main display to have Windows' HDR on."""
+    tell: HDR output needs the main display to have Windows' HDR on, or on a Mac to be able to go past SDR white
+    (framegen/edr_present.py: a display with HDR on, or a Mac's own XDR display)."""
     limits: dict = {}
+    if sys.platform == "darwin" and os.name != "nt":
+        try:
+            from . import edr_present
+            d = edr_present.display_edr()
+            if d is not None and not d["hdr"] and not edr_present.HDR_FORCE:
+                limits["hdr"] = {"hdr10": HDR10_NEEDS_MAC}
+        except Exception:  # noqa: BLE001 - can't tell: nothing is greyed out
+            pass
     if os.name == "nt":
         try:
             from .dxgi_present import display_hdr
