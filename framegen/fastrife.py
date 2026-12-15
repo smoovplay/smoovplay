@@ -17,12 +17,26 @@ Results match the reference forward to fp16 rounding (checked by scripts/check_f
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
 
 def _resize(t: torch.Tensor, factor: float) -> torch.Tensor:
     return t if factor == 1 else F.interpolate(t, scale_factor=factor, mode="bilinear")
+
+
+def logit_shift(t: float) -> float:
+    """Logit offset ``log((1 - t) / t)`` for time-weighted occlusion blending from a midpoint mask.
+
+    Equivalent to ``((1 - t) * m) / ((1 - t) * m + t * (1 - m))`` on ``m = sigmoid(mask)``, with exact
+    zero shift at ``t == 0.5`` and smooth saturation at occlusion extremes (``m -> 0`` or ``m -> 1``).
+    """
+    if t == 0.5:
+        return 0.0
+    tc = min(max(float(t), 1e-6), 1.0 - 1e-6)
+    return math.log((1.0 - tc) / tc)
 
 
 class FastIFNet:
@@ -40,9 +54,11 @@ class FastIFNet:
         # Timestep is a constant plane (0.5 = midpoint); its bilinear downsample is the same constant.
         # Static tensors, so CUDA graphs read whatever set_timestep last wrote.
         self.timestep = {}
+        self._half_timestep = {}
         for s in self.scales:
             probe = _resize(torch.zeros(1, 1, ph, pw, device=device), 1.0 / s)
             self.timestep[s] = torch.full(probe.shape, 0.5, dtype=dtype, device=device)
+            self._half_timestep[s] = torch.full(probe.shape, 0.5, dtype=dtype, device=device)
 
     def set_timestep(self, t: float) -> None:
         for plane in self.timestep.values():
@@ -86,3 +102,65 @@ class FastIFNet:
             w1 = self._warp(src1[:, :3] if last else src1, flow[:, 2:4])
         m = torch.sigmoid(mask.float())
         return w0 * m + w1 * (1 - m)
+
+    @torch.no_grad()
+    def flow_and_mask(self, src0: torch.Tensor, src1: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Midpoint (t=0.5) optical flow (1, 4, H, W) and mask logits (1, 1, H, W) between two `make_src` tensors.
+
+        Skips the final image warps so `warp_blend()` can synthesise one or more timesteps from the same flow.
+        """
+        dt = self.dtype
+        flow = mask = feat = None
+        w0, w1 = src0, src1
+        n = len(self.blocks)
+        for i, (blk, s) in enumerate(zip(self.blocks, self.scales)):
+            a = _resize(w0, 1.0 / s).to(dt)
+            b = _resize(w1, 1.0 / s).to(dt)
+            ts = self._half_timestep[s]
+            parts = [a[:, :3], b[:, :3], a[:, 3:], b[:, 3:], ts]
+            if flow is not None:
+                parts += [_resize(mask, 1.0 / s), _resize(feat, 1.0 / s), _resize(flow, 1.0 / s) / s]
+            x = torch.cat(parts, 1).contiguous(memory_format=torch.channels_last)
+            tmp = blk.lastconv(blk.convblock(blk.conv0(x))).contiguous()
+            tmp = _resize(tmp, s)
+            fd = tmp[:, :4] * s
+            flow = fd if flow is None else flow + fd
+            mask, feat = tmp[:, 4:5], tmp[:, 5:]
+            if i != n - 1:
+                w0 = self._warp(src0, flow[:, :2])
+                w1 = self._warp(src1, flow[:, 2:4])
+        return flow, mask
+
+    @torch.no_grad()
+    def warp_blend(
+        self,
+        src0: torch.Tensor,
+        src1: torch.Tensor,
+        flow: torch.Tensor,
+        mask: torch.Tensor,
+        t: float | torch.Tensor = 0.5,
+        logit_bias: float | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Synthesise a frame (1, 3, H, W) fp32 at timestep `t` in (0, 1) from midpoint `(flow, mask)`.
+
+        At Python float `t == 0.5`, skips advection and scaling so the result matches `__call__` at t=0.5 exactly.
+        For `t != 0.5` (or GPU scalar tensors inside a CUDA graph), performs one-step midpoint flow advection
+        along `(f1 - f0)`, scales the backward flows by `2 * t` and `2 * (1 - t)`, and applies time-weighted
+        occlusion blending (`sigmoid(mask + log((1 - t) / t))`).
+        """
+        if not torch.is_tensor(t) and t == 0.5:
+            w0 = self._warp(src0[:, :3], flow[:, :2])
+            w1 = self._warp(src1[:, :3], flow[:, 2:4])
+            m = torch.sigmoid(mask.float())
+            return w0 * m + w1 * (1.0 - m)
+
+        fl = flow.float()
+        mk = mask.float()
+        disp = (0.5 - t) * (fl[:, 2:4] - fl[:, :2])
+        adv = self._warp(torch.cat([fl, mk], dim=1), disp)
+        fl, mk = adv[:, :4], adv[:, 4:5]
+        w0 = self._warp(src0[:, :3], fl[:, :2] * (2.0 * t))
+        w1 = self._warp(src1[:, :3], fl[:, 2:4] * (2.0 * (1.0 - t)))
+        bias = logit_shift(float(t)) if logit_bias is None else logit_bias
+        m = torch.sigmoid(mk + bias)
+        return w0 * m + w1 * (1.0 - m)

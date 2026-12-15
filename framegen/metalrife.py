@@ -30,6 +30,8 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from .fastrife import logit_shift
+
 KERNELS = r"""
 #include <metal_stdlib>
 using namespace metal;
@@ -99,6 +101,18 @@ inline Taps taps(Tmp t, int Y, int X) {
     return k;
 }
 
+// Bilinear upsampling by t.s (PyTorch, align_corners=False) at continuous full-resolution pixel (ay, ax).
+inline Taps taps_f(Tmp t, float ay, float ax) {
+    Taps k;
+    float inv = 1.0f / float(t.s);
+    float fy = clamp((ay + 0.5f) * inv - 0.5f, 0.0f, float(t.h - 1));
+    float fx = clamp((ax + 0.5f) * inv - 0.5f, 0.0f, float(t.w - 1));
+    k.y0 = int(fy); k.x0 = int(fx);
+    k.ly = fy - float(k.y0); k.lx = fx - float(k.x0);
+    k.y1 = min(k.y0 + 1, t.h - 1); k.x1 = min(k.x0 + 1, t.w - 1);
+    return k;
+}
+
 inline float up(Tmp t, Taps k, int c) {
     float a = tval(t, c, k.y0, k.x0), b = tval(t, c, k.y0, k.x1);
     float e = tval(t, c, k.y1, k.x0), f = tval(t, c, k.y1, k.x1);
@@ -111,6 +125,16 @@ inline float4 flow_at(thread const Tmps& T, int n, int Y, int X) {
     for (int j = 0; j < n; ++j) {
         Tmp t = pick(T, j);
         Taps k = taps(t, Y, X);
+        fl += float(t.s) * float4(up(t, k, 0), up(t, k, 1), up(t, k, 2), up(t, k, 3));
+    }
+    return fl;
+}
+
+inline float4 flow_at_f(thread const Tmps& T, int n, float ay, float ax) {
+    float4 fl = float4(0.0f);
+    for (int j = 0; j < n; ++j) {
+        Tmp t = pick(T, j);
+        Taps k = taps_f(t, ay, ax);
         fl += float(t.s) * float4(up(t, k, 0), up(t, k, 1), up(t, k, 2), up(t, k, 3));
     }
     return fl;
@@ -205,11 +229,23 @@ kernel void block_input(device half4* xo [[buffer(0)]],
 }
 
 // The in-between frame at (Y, X), both images warped by the final flow and blended by sigmoid(mask).
+// When t == 0.5f, uses the flow and mask directly (exact midpoint or per-timestep flow).
+// When t != 0.5f, reuses midpoint flow with one-step advection, linear flow scaling and logit-shifted mask.
 inline float3 final_mid(device const half4* S0, device const half4* S1, thread const Tmps& T, int n,
-                        int PH, int PW, int Y, int X) {
+                        int PH, int PW, int Y, int X, float t, float logit_bias) {
     float4 fl = flow_at(T, n, Y, X);
     Tmp tl = pick(T, n - 1);
-    float m = up(tl, taps(tl, Y, X), 4);
+    float m;
+    if (t == 0.5f) {
+        m = up(tl, taps(tl, Y, X), 4);
+    } else {
+        float2 disp = (0.5f - t) * (fl.zw - fl.xy);
+        float ay = clamp(float(Y) + disp.y, 0.0f, float(PH - 1));
+        float ax = clamp(float(X) + disp.x, 0.0f, float(PW - 1));
+        fl = flow_at_f(T, n, ay, ax);
+        m = up(tl, taps_f(tl, ay, ax), 4) + logit_bias;
+        fl = float4(fl.xy * (2.0f * t), fl.zw * (2.0f * (1.0f - t)));
+    }
     m = 1.0f / (1.0f + exp(-m));
     float3 w0 = warp3(S0, PH, PW, float(X) + fl.x, float(Y) + fl.y);
     float3 w1 = warp3(S1, PH, PW, float(X) + fl.z, float(Y) + fl.w);
@@ -221,11 +257,13 @@ kernel void final_u8(device uchar* out [[buffer(0)]],
                      device const half4* S0 [[buffer(1)]],
                      device const half4* S1 [[buffer(2)]],
                      TMP_ARGS,
+                     constant float& t [[buffer(9)]],
+                     constant float& logit_bias [[buffer(10)]],
                      uint2 g [[thread_position_in_grid]]) {
     int PH = int(p[0]), PW = int(p[1]), n = int(p[2]), H = int(p[3]), W = int(p[4]);
     if (int(g.x) >= W || int(g.y) >= H) return;
     Tmps T = tmps(d0, d1, d2, d3, d4, p);
-    float3 mid = final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x));
+    float3 mid = final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x), t, logit_bias);
     float3 v = rint(clamp(mid, 0.0f, 1.0f) * 255.0f);
     long o = (long(g.y) * W + g.x) * 3;
     out[o] = uchar(v.z); out[o + 1] = uchar(v.y); out[o + 2] = uchar(v.x);  // BGR
@@ -235,11 +273,13 @@ kernel void final_f16(device half* out [[buffer(0)]],
                       device const half4* S0 [[buffer(1)]],
                       device const half4* S1 [[buffer(2)]],
                       TMP_ARGS,
+                      constant float& t [[buffer(9)]],
+                      constant float& logit_bias [[buffer(10)]],
                       uint2 g [[thread_position_in_grid]]) {
     int PH = int(p[0]), PW = int(p[1]), n = int(p[2]), H = int(p[3]), W = int(p[4]);
     if (int(g.x) >= W || int(g.y) >= H) return;
     Tmps T = tmps(d0, d1, d2, d3, d4, p);
-    float3 mid = clamp(final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x)), 0.0f, 1.0f);
+    float3 mid = clamp(final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x), t, logit_bias), 0.0f, 1.0f);
     long o = (long(g.y) * W + g.x) * 3;
     out[o] = half(mid.z); out[o + 1] = half(mid.y); out[o + 2] = half(mid.x);  // BGR
 }
@@ -250,11 +290,13 @@ kernel void final_mid_f32(device float* out [[buffer(0)]],
                           device const half4* S0 [[buffer(1)]],
                           device const half4* S1 [[buffer(2)]],
                           TMP_ARGS,
+                          constant float& t [[buffer(9)]],
+                          constant float& logit_bias [[buffer(10)]],
                           uint2 g [[thread_position_in_grid]]) {
     int PH = int(p[0]), PW = int(p[1]), n = int(p[2]);
     if (int(g.x) >= PW || int(g.y) >= PH) return;
     Tmps T = tmps(d0, d1, d2, d3, d4, p);
-    float3 mid = final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x));
+    float3 mid = final_mid(S0, S1, T, n, PH, PW, int(g.y), int(g.x), t, logit_bias);
     long plane = long(PH) * PW, o = long(g.y) * PW + g.x;
     out[o] = mid.x; out[o + plane] = mid.y; out[o + 2 * plane] = mid.z;
 }
@@ -480,17 +522,30 @@ class MetalIFNet:
         return ds, tp
 
     @torch.no_grad()
+    def warp_from_flow(self, src0: torch.Tensor, src1: torch.Tensor, ds: list[torch.Tensor], tp: list[int],
+                       t: float, out: torch.Tensor) -> None:
+        """Writes the frame at `t` in (0, 1) from cached midpoint block outputs `(ds, tp)` to `out`."""
+        k = self.lib.final_u8 if out.dtype == torch.uint8 else self.lib.final_f16
+        k(out, src0, src1, *self._args(ds, tp, [self.ph, self.pw, len(ds), self.h, self.w], src0),
+          float(t), logit_shift(t), threads=(self.w, self.h), group_size=(32, 8))
+
+    @torch.no_grad()
+    def warp_mid_from_flow(self, src0: torch.Tensor, src1: torch.Tensor, ds: list[torch.Tensor], tp: list[int],
+                           t: float) -> torch.Tensor:
+        """The frame at `t` in (0, 1) from cached midpoint `(ds, tp)` as (1, 3, PH, PW) fp32 RGB (for Steady HUD)."""
+        self.lib.final_mid_f32(self.mid, src0, src1,
+                               *self._args(ds, tp, [self.ph, self.pw, len(ds), self.h, self.w], src0),
+                               float(t), logit_shift(t), threads=self.grid_full, group_size=(32, 8))
+        return self.mid
+
+    @torch.no_grad()
     def interpolate(self, src0: torch.Tensor, src1: torch.Tensor, t: float, out: torch.Tensor) -> None:
         """Writes the frame at t between two slots to `out`, HxWx3 BGR (uint8, or fp16 0..1)."""
         ds, tp = self.flow(src0, src1, t)
-        k = self.lib.final_u8 if out.dtype == torch.uint8 else self.lib.final_f16
-        k(out, src0, src1, *self._args(ds, tp, [self.ph, self.pw, len(ds), self.h, self.w], src0),
-          threads=(self.w, self.h), group_size=(32, 8))
+        self.warp_from_flow(src0, src1, ds, tp, 0.5, out)
 
     @torch.no_grad()
     def interpolate_mid(self, src0: torch.Tensor, src1: torch.Tensor, t: float) -> torch.Tensor:
         """The frame at t as (1, 3, PH, PW) fp32 RGB, unclamped (FastIFNet's output, for Steady HUD)."""
         ds, tp = self.flow(src0, src1, t)
-        self.lib.final_mid_f32(self.mid, src0, src1, *self._args(ds, tp, [self.ph, self.pw, len(ds), self.h, self.w],
-                                                                 src0), threads=self.grid_full, group_size=(32, 8))
-        return self.mid
+        return self.warp_mid_from_flow(src0, src1, ds, tp, 0.5)

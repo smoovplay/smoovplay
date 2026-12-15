@@ -27,7 +27,7 @@ import torch
 import torch.nn.functional as F
 
 from . import gpu
-from .fastrife import FastIFNet
+from .fastrife import FastIFNet, logit_shift
 # Steady HUD (shared with NVIDIA VFG); its constants are still importable from here, as before
 from .steady import STEADY_HUD_EDGE, STEADY_HUD_EDGE_R, STEADY_HUD_THRESHOLD, SteadyHud  # noqa: F401
 from .sync import CAPTURE_LOCK
@@ -73,6 +73,7 @@ class RifeInterpolator:
         build_engine: bool = True,
         hdr: bool = False,
         metal: bool = True,
+        reuse_flow: bool = True,
     ) -> None:
         """`reference=True` runs the unmodified vs-rife forward (for validating FastIFNet).
         backend="trt" runs the flow network as a TensorRT engine (built and cached on first use; with
@@ -84,7 +85,11 @@ class RifeInterpolator:
         metal: on Apple's GPU (device "mps", fp16, backend "torch") the flow network runs as framegen/metalrife.py's
         MetalIFNet. It uses PyTorch's convolutions with hand-written Metal kernels for the rest, and takes well under
         half of eager FastIFNet's time there. metal=False or SMOOVPLAY_METAL=0 runs eager FastIFNet instead, as does
-        a Metal that can't build the kernels."""
+        a Metal that can't build the kernels.
+        reuse_flow: compute the midpoint (t=0.5) flow and occlusion mask once per real frame pair and reuse it across
+        multiple timesteps (90 and 120 fps) via one-step advection, linear flow scaling and time-weighted occlusion
+        blending. At t=0.5 it matches the standard midpoint pass exactly; reuse_flow=False or SMOOVPLAY_REUSE_FLOW=0
+        runs the full flow network for every timestep. Disabled automatically for reference=True and backend='trt'."""
         if version not in MODELS:
             raise ValueError(f"unknown model {version!r}; choose from {list(MODELS)}")
         if scale not in (0.25, 0.5, 1.0, 2.0):
@@ -162,15 +167,42 @@ class RifeInterpolator:
         elif backend != "torch":
             raise ValueError(f"unknown backend {backend!r}")
 
+        self.reuse_flow = bool(
+            reuse_flow
+            and os.environ.get("SMOOVPLAY_REUSE_FLOW", "1") != "0"
+            and self.fast is not None
+            and self.trt is None
+        )
+        # Per-slot generation counters key the cached midpoint flow so prepare() always invalidates it.
+        self._slot_gen = [0, 0]
+        self._gen_seq = 0
+        self._flow_key: tuple[int, int, int, int] | None = None
+        self._metal_flow: tuple[list[torch.Tensor], list[int]] | None = None
+        self._fast_flow: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._flow_computes = 0
+
         self._graphs: dict[tuple, torch.cuda.CUDAGraph] = {}
         self.cuda_graph = cuda_graph
         if cuda_graph:
+            if self.reuse_flow:
+                self._flow_buf = torch.zeros((1, 4, ph, pw), dtype=dt, device=dev)
+                self._mask_buf = torch.zeros((1, 1, ph, pw), dtype=dt, device=dev)
+                self._reuse_t = torch.tensor(0.5, dtype=torch.float32, device=dev)
+                self._reuse_logit = torch.tensor(0.0, dtype=torch.float32, device=dev)
             for slot in (0, 1):
                 self._graphs[("prep", slot)] = self._capture(lambda s=slot: self._prepare_eager(s))
                 self._graphs[("mask", slot)] = self._capture(lambda s=slot: self._steady_mask(1 - s, s))
-                for steady in (False, True):  # two variants, so Steady HUD costs nothing when it's off
-                    self._graphs[("interp", slot, steady)] = self._capture(
-                        lambda s=slot, st=steady: self._interp_eager(1 - s, s, st))
+                if self.reuse_flow:
+                    self._graphs[("flow", slot)] = self._capture(lambda s=slot: self._flow_graph(1 - s, s))
+                    for steady in (False, True):
+                        self._graphs[("warp_mid", slot, steady)] = self._capture(
+                            lambda s=slot, st=steady: self._warp_graph(1 - s, s, st, mid_only=True))
+                        self._graphs[("warp_t", slot, steady)] = self._capture(
+                            lambda s=slot, st=steady: self._warp_graph(1 - s, s, st, mid_only=False))
+                else:
+                    for steady in (False, True):  # two variants, so Steady HUD costs nothing when it's off
+                        self._graphs[("interp", slot, steady)] = self._capture(
+                            lambda s=slot, st=steady: self._interp_eager(1 - s, s, st))
 
     def _metal_engine(self):
         """framegen/metalrife.py's MetalIFNet where it applies (Apple's GPU, fp16), else None for eager FastIFNet."""
@@ -208,6 +240,15 @@ class RifeInterpolator:
             self.img[slot].copy_(x)
             self.feat[slot].copy_(self.encode(x))
 
+    def _write_mid(self, mid: torch.Tensor, a: int, b: int, steady: bool) -> None:
+        if steady:
+            mid = self._steady(mid, a, b)
+        mid = mid[0, :, : self.h, : self.w].flip(0).permute(1, 2, 0)  # RGB->BGR, HWC
+        if self.hdr:
+            self.out_u8.copy_(mid.clamp(0.0, 1.0))
+        else:
+            self.out_u8.copy_(mid.clamp(0.0, 1.0).mul(255.0).round_().to(torch.uint8))
+
     @torch.no_grad()
     def _interp_eager(self, a: int, b: int, steady: bool = False) -> None:
         if self.metal is not None and not steady:
@@ -223,13 +264,43 @@ class RifeInterpolator:
             mid = self.flownet(
                 self.img[a], self.img[b], self.timestep, self.flow_div, self.grid, self.feat[a], self.feat[b]
             )
-        if steady:
-            mid = self._steady(mid, a, b)
-        mid = mid[0, :, : self.h, : self.w].flip(0).permute(1, 2, 0)  # RGB->BGR, HWC
-        if self.hdr:
-            self.out_u8.copy_(mid.clamp(0.0, 1.0))
+        self._write_mid(mid, a, b, steady)
+
+    @torch.no_grad()
+    def _compute_flow_eager(self, a: int, b: int) -> None:
+        if self.metal is not None:
+            self._metal_flow = self.metal.flow(self.src[a], self.src[b], 0.5)
         else:
-            self.out_u8.copy_(mid.clamp(0.0, 1.0).mul(255.0).round_().to(torch.uint8))
+            self._fast_flow = self.fast.flow_and_mask(self.src[a], self.src[b])
+
+    @torch.no_grad()
+    def _warp_from_flow_eager(self, a: int, b: int, t: float, steady: bool) -> None:
+        if self.metal is not None:
+            ds, tp = self._metal_flow
+            if not steady:
+                self.metal.warp_from_flow(self.src[a], self.src[b], ds, tp, t, self.out_u8)
+                return
+            mid = self.metal.warp_mid_from_flow(self.src[a], self.src[b], ds, tp, t)
+        else:
+            fl, mk = self._fast_flow
+            mid = self.fast.warp_blend(self.src[a], self.src[b], fl, mk, t)
+        self._write_mid(mid, a, b, steady)
+
+    @torch.no_grad()
+    def _flow_graph(self, a: int, b: int) -> None:
+        fl, mk = self.fast.flow_and_mask(self.src[a], self.src[b])
+        self._flow_buf.copy_(fl)
+        self._mask_buf.copy_(mk)
+
+    @torch.no_grad()
+    def _warp_graph(self, a: int, b: int, steady: bool, mid_only: bool) -> None:
+        if mid_only:
+            mid = self.fast.warp_blend(self.src[a], self.src[b], self._flow_buf, self._mask_buf, 0.5)
+        else:
+            mid = self.fast.warp_blend(
+                self.src[a], self.src[b], self._flow_buf, self._mask_buf, self._reuse_t, self._reuse_logit
+            )
+        self._write_mid(mid, a, b, steady)
 
     def _rgb(self, slot: int) -> torch.Tensor:
         """Slot's real frame, (1, 3, ph, pw) RGB 0..1."""
@@ -285,23 +356,49 @@ class RifeInterpolator:
             self._prepare_eager(slot)
             if self.steady > 0:
                 self._steady_mask(1 - slot, slot)
+        self._gen_seq += 1
+        self._slot_gen[slot] = self._gen_seq
+        self._flow_key = None
+        self._metal_flow = None
+        self._fast_flow = None
         self._slot = slot
 
     def interpolate(self, newest_slot: int, t: float = 0.5) -> torch.Tensor:
         """Frame at fraction t (0.5 = midpoint) from slot (1-newest_slot) to newest_slot -> `out_u8`.
         Each call overwrites `out_u8`, so for several timesteps copy each result out before the next."""
         if t != self._t:  # the graphs read these static planes, so no recapture is needed
-            if self.trt is not None:
-                self.trt.set_timestep(t)
-            if self.metal is not None:
-                pass  # MetalIFNet takes t as an argument
-            elif self.fast is not None:
-                self.fast.set_timestep(t)
-            else:
-                self.timestep.fill_(t)
+            if not self.reuse_flow:
+                if self.trt is not None:
+                    self.trt.set_timestep(t)
+                if self.metal is not None:
+                    pass  # MetalIFNet takes t as an argument
+                elif self.fast is not None:
+                    self.fast.set_timestep(t)
+                else:
+                    self.timestep.fill_(t)
             self.hud.t_now.fill_(t)
             self._t = t
         steady = self.steady > 0
+        if self.reuse_flow:
+            a, b = 1 - newest_slot, newest_slot
+            key = (a, b, self._slot_gen[a], self._slot_gen[b])
+            if self._flow_key != key:
+                if self.cuda_graph:
+                    self._graphs[("flow", newest_slot)].replay()
+                else:
+                    self._compute_flow_eager(a, b)
+                self._flow_key = key
+                self._flow_computes += 1
+            if self.cuda_graph:
+                if t == 0.5:
+                    self._graphs[("warp_mid", newest_slot, steady)].replay()
+                else:
+                    self._reuse_t.fill_(t)
+                    self._reuse_logit.fill_(logit_shift(t))
+                    self._graphs[("warp_t", newest_slot, steady)].replay()
+            else:
+                self._warp_from_flow_eager(a, b, t, steady)
+            return self.out_u8
         if self.cuda_graph:
             self._graphs[("interp", newest_slot, steady)].replay()
         else:
