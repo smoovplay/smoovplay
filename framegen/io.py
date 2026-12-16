@@ -313,6 +313,8 @@ FULLSCREEN_STYLE = os.environ.get("FRAMEGEN_FULLSCREEN_STYLE", "none")
 # display has Windows' HDR on, the window presents through DXGI (8-bit) and fullscreen is a borderless window over the
 # monitor, as with HDR output. FRAMEGEN_KEEP_HDR=0 turns this off (OpenGL's own presentation, as before).
 KEEP_HDR = os.environ.get("FRAMEGEN_KEEP_HDR", "1") != "0"
+# On a Mac, HDR output goes through a Metal layer that macOS shows with EDR (framegen/edr_present.py), not DXGI.
+EDR = sys.platform == "darwin"
 KEEP_HDR_REASON = ("With Windows' HDR on, the window always uses the low-delay presentation: the standard one switches "
                    "the display to SDR in fullscreen, which changes the colours.")
 
@@ -374,6 +376,28 @@ def _mac_hide_bars(hide: bool) -> None:
         put(app, objc.sel_registerName(b"setPresentationOptions:"), (1 | 4) if hide else 0)
     except Exception as e:  # noqa: BLE001 - it only affects the bars, and the picture goes on
         print(f"[display] couldn't {'hide' if hide else 'show'} the menu bar and the Dock ({str(e)[:160]})")
+
+
+def _mac_srgb(nswindow) -> None:
+    """On a Mac, says the window's pixels are sRGB. OpenGL draws the display's own colours otherwise, so on a display
+    with a wider gamut (a MacBook's P3, most HDR monitors) every colour came out more saturated than the game's, an
+    HDR stream shown in SDR included. With this macOS converts them, as it does for the Metal windows. nswindow is
+    glfw.get_cocoa_window's. A failure only leaves the colours as they were."""
+    import ctypes
+    import ctypes.util
+    try:
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype, objc.objc_getClass.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        objc.sel_registerName.restype, objc.sel_registerName.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+        send = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        get = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(send)
+        put = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(send)
+        space = get(objc.objc_getClass(b"NSColorSpace"), objc.sel_registerName(b"sRGBColorSpace"))
+        window = nswindow if isinstance(nswindow, int) else ctypes.cast(nswindow, ctypes.c_void_p).value
+        if space and window:
+            put(window, objc.sel_registerName(b"setColorSpace:"), space)
+    except Exception as e:  # noqa: BLE001 - only the colours' accuracy, and the picture goes on
+        print(f"[display] couldn't mark the window as sRGB ({str(e)[:160]})")
 
 
 def _say_if_slow(what: str, t0: float, limit_ms: float = 250.0) -> None:
@@ -542,6 +566,8 @@ class GLWindowSink:
     them through a 10-bit DXGI swap chain in HDR10's colour space, whatever "present" says; fullscreen is then a
     borderless window over the monitor. Looks and RTX VSR are off. If that swap chain can't be made (no HDR display,
     no NVIDIA interop), self.hdr10 is False and the window is the usual SDR one: the caller then sends SDR frames.
+    On a Mac the window presents them through a Metal layer that macOS shows with EDR (framegen/edr_present.py),
+    with the same fallback.
 
     With Windows' HDR on for the main display (KEEP_HDR), an SDR picture also goes through DXGI, an 8-bit swap chain,
     whatever "present" says, and fullscreen is a borderless window over the monitor: OpenGL's own fullscreen would
@@ -581,7 +607,9 @@ class GLWindowSink:
             self.target_monitor = resolve_monitor(st.monitor)
         else:
             self.target_monitor = None
-        self.dx = None  # a DxgiPresenter when the window presents through DXGI (_choose_presentation)
+        # A DxgiPresenter when the window presents through DXGI, or on a Mac an EdrPresenter for HDR output
+        # (_choose_presentation). Both have fbo, resize(), present() and close().
+        self.dx = None
         self.overlay_of = overlay_of
         self.hdr10 = False  # presenting HDR10 (hdr asked for, and the swap chain could be made)
         self.keep_hdr = False  # presenting SDR through DXGI because Windows' HDR is on (KEEP_HDR)
@@ -600,6 +628,8 @@ class GLWindowSink:
             ww, wh = _first_size(glfw, w, h)
             self.win = self.glwin = glfw.create_window(ww, wh, "SmoovPlay", None, None)
             glfw.default_window_hints()
+            if sys.platform == "darwin":
+                _mac_srgb(glfw.get_cocoa_window(self.win))
             if overlay_of is None:
                 self.windowed_pos = self._place_on_monitor(self.win, ww, wh)
                 glfw.show_window(self.win)
@@ -890,7 +920,10 @@ class GLWindowSink:
             mon = getattr(self, "target_monitor", None)
             device = mon.device if mon is not None else None
             hdr_on = KEEP_HDR and (windows_hdr_on(device) if device else windows_hdr_on())
-            if hdr:
+            if hdr and EDR:
+                self._open_edr(w, h, peak=hdr_peak)
+                self.hdr10 = self.dx is not None
+            elif hdr:
                 self._open_dxgi(w, h, hdr=True, peak=hdr_peak)
                 self.hdr10 = self.dx is not None
             if self.dx is None and hdr_on:  # (also when HDR output's 10-bit swap chain couldn't be made: SDR, then)
@@ -974,8 +1007,48 @@ class GLWindowSink:
             else:
                 print(f"[display] low-delay window presentation unavailable ({str(e)[:200]}); using OpenGL's own")
 
+    def _open_edr(self, w: int, h: int, peak: float = 1000.0) -> None:
+        """HDR output on a Mac: the video window gets a Metal layer that macOS shows with EDR, and no OpenGL context
+        of its own (GLFW NO_API); OpenGL draws on a hidden window (framegen/edr_present.py). Leaves self.dx None
+        (and no windows) if any of it fails, so the caller opens the usual OpenGL window and shows HDR in SDR."""
+        glfw = self.glfw
+        win = glwin = None
+        try:
+            from .edr_present import EdrPresenter
+            from .glsl import context_hints
+            glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+            context_hints(glfw)  # OpenGL 4.1 core, for the shaders
+            glwin = glfw.create_window(64, 64, "framegen (OpenGL)", None, None)
+            glfw.default_window_hints()
+            if not glwin:
+                raise RuntimeError("couldn't open an OpenGL context")
+            glfw.window_hint(glfw.CLIENT_API, glfw.NO_API)
+            glfw.window_hint(glfw.VISIBLE, glfw.FALSE)
+            ww, wh = _first_size(glfw, w, h)
+            win = glfw.create_window(ww, wh, "SmoovPlay", None, None)
+            glfw.default_window_hints()
+            if not win:
+                raise RuntimeError("couldn't open the window")
+            self.windowed_pos = self._place_on_monitor(win, ww, wh)
+            glfw.show_window(win)
+            glfw.make_context_current(glwin)
+            fw, fh = glfw.get_framebuffer_size(win)
+            self.dx = EdrPresenter(self.GL, glfw.get_cocoa_window(win), fw, fh, peak_nits=peak)
+            self.win, self.glwin = win, glwin
+            print(f"[display] window presentation: Metal layer, HDR10 (half floats, PQ, BT.2020) shown with EDR; "
+                  f"SDR white at {self.dx.white_nits:.0f} nits, headroom now {self.dx.headroom():.2f} (Experimental)")
+        except Exception as e:  # noqa: BLE001 - any failure: the usual window, and HDR shown in SDR
+            glfw.default_window_hints()
+            glfw.make_context_current(None)
+            for wnd in (win, glwin):
+                if wnd:
+                    glfw.destroy_window(wnd)
+            self.dx = None
+            self.windowed_pos = None
+            print(f"[display] HDR output unavailable ({str(e)[:200]}); showing HDR in SDR")
+
     def _target(self) -> int:
-        """The framebuffer the picture is drawn into: the window's own, or DXGI's offscreen one."""
+        """The framebuffer the picture is drawn into: the window's own, or the presenter's offscreen one."""
         return self.dx.fbo if self.dx is not None else 0
 
     def _may_tear(self) -> bool:
@@ -989,7 +1062,7 @@ class GLWindowSink:
                 return  # minimised: nothing to show, and a flip-model Present can wait for a window nobody sees
             t0 = time.perf_counter()
             self.dx.present(self.settings.vsync, tear=self._may_tear())
-            _say_if_slow("DXGI Present", t0)
+            _say_if_slow("Metal present" if EDR else "DXGI Present", t0)
         else:
             self.glfw.swap_buffers(self.win)
 

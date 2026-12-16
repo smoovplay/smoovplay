@@ -106,3 +106,48 @@ def test_match_codec_off_and_opt_out_touch_nothing(key, monkeypatch):
     import winreg
     with pytest.raises(FileNotFoundError):  # the key was never even made
         winreg.OpenKey(winreg.HKEY_CURRENT_USER, key)
+
+
+# ---- on a Mac, chiaki-ng's settings are in its preferences; the tests use a domain of their own, deleted afterwards
+@pytest.fixture
+def domain():
+    if sys.platform != "darwin":
+        pytest.skip("macOS preferences")
+    import subprocess
+    name = f"cc.smoovplay.test-{uuid.uuid4().hex[:8]}"
+    yield name
+    subprocess.run([cs.DEFAULTS, "delete", name], capture_output=True)
+    from pathlib import Path
+    Path.home().joinpath("Library", "Preferences", name + ".plist").unlink(missing_ok=True)  # (delete leaves it, empty)
+
+
+def test_on_a_mac_match_codec_writes_both_codecs_to_the_preferences(domain, monkeypatch, capsys):
+    monkeypatch.delenv("FRAMEGEN_CHIAKI_CODEC", raising=False)
+    monkeypatch.setattr(cs, "_hdr_display", lambda device=None: True)
+    assert cs._mac_read(domain) == {n: None for n in cs.NAMES}  # chiaki-ng hasn't run yet: H.265, its default
+    assert cs.match_codec("auto", nvidia=True, key=domain) == HDR
+    assert cs._mac_read(domain) == {n: HDR for n in cs.NAMES}
+    assert "set to H.265 HDR (was H.265), as this display has HDR on" in capsys.readouterr().out
+    assert cs.match_codec("auto", nvidia=True, key=domain) is None  # already: nothing said
+    assert capsys.readouterr().out == ""
+    monkeypatch.setattr(cs, "_hdr_display", lambda device=None: False)  # HDR turned off for the display since
+    assert cs.match_codec("auto", nvidia=True, key=domain) is None
+    assert cs._mac_read(domain) == {n: HDR for n in cs.NAMES}  # never switched back
+
+
+def test_on_a_mac_match_codec_leaves_h264_to_auto_and_writes_nothing_for_nothing(domain, monkeypatch):
+    import subprocess
+    monkeypatch.delenv("FRAMEGEN_CHIAKI_CODEC", raising=False)
+    monkeypatch.setattr(cs, "_hdr_display", lambda device=None: False)
+    assert cs.match_codec("auto", nvidia=True, key=domain) is None  # nothing to write
+    assert cs.match_codec("off", nvidia=True, key=domain) is None
+    monkeypatch.setenv("FRAMEGEN_CHIAKI_CODEC", "0")
+    assert cs.match_codec("hdr10", nvidia=True, key=domain) is None
+    monkeypatch.delenv("FRAMEGEN_CHIAKI_CODEC")
+    assert subprocess.run([cs.DEFAULTS, "read", domain], capture_output=True).returncode != 0  # never made
+    subprocess.run([cs.DEFAULTS, "write", domain, cs.MAC_PREFIX + "codec_local_ps5", "-string", "h264"], check=True)
+    monkeypatch.setattr(cs, "_hdr_display", lambda device=None: True)
+    assert cs.match_codec("auto", nvidia=True, key=domain) == HDR  # the one that isn't set goes to HDR
+    assert cs._mac_read(domain) == {"codec_local_ps5": "h264", "codec_remote_ps5": HDR}  # Auto leaves H.264 alone
+    assert cs.match_codec("sdr", nvidia=True, key=domain) == HDR  # On changes it: HDR needs H.265
+    assert cs._mac_read(domain) == {n: HDR for n in cs.NAMES}

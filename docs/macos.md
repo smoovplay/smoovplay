@@ -117,7 +117,16 @@ most 24 characters after `Local\`, because macOS allows 31 for a shared-memory n
 - Frames reach the window through the CPU, whose memory the GPU shares. That costs about 3 ms a frame, which Auto
   motion detail and Auto-detect count. FSR 1, Looks and Fill the screen work. Fullscreen covers the menu bar and the
   Dock.
-- An HDR stream is tone-mapped on Apple's GPU and shown in SDR.
+- HDR (the HDR setting, Off by default): "On, shown in SDR" tone-maps an HDR stream on Apple's GPU. "On, HDR
+  output" keeps it HDR10 as half floats through RIFE and FSR 1, and the window shows it through a Metal layer with
+  EDR (`framegen/edr_present.py`), since OpenGL on a Mac can't open an HDR window. It needs a display that can go
+  past SDR white: one with High Dynamic Range on in System Settings > Displays, or a Mac's own XDR display. On any
+  other, HDR output is greyed out and Auto shows the stream in SDR. The game's 203 nits sit at the desktop's white,
+  and macOS rolls off what the display can't reach. Auto and On set chiaki-ng's codec to H.265 HDR in its
+  preferences, as they do in the registry on Windows. `FRAMEGEN_HDR_FORCE=1` makes the HDR10 window on a display
+  without HDR, where macOS fits the picture to SDR itself.
+- The OpenGL window says its pixels are sRGB, so macOS converts them for a display with a wider gamut (a MacBook's
+  P3, most HDR monitors). Without that every colour came out more saturated than the game's.
 - Instant replay encodes with VideoToolbox and saves to `~/Movies/SmoovPlay`. Settings, looks and Auto-detect's
   times are kept in `~/Library/Application Support/framegen`.
 - While the video plays, `caffeinate` keeps the screen on. The decoder and video threads run as user-interactive
@@ -126,7 +135,6 @@ most 24 characters after `Local\`, because macOS allows 31 for a shared-memory n
 ### Not done yet
 
 - TensorRT, NVIDIA VFG and RTX VSR are NVIDIA's, so their rows are greyed out in the menu.
-- HDR output, which goes through DXGI on Windows.
 - Window capture, keys that work while another app is in front, and minimising chiaki-ng's window. "Minimise
   chiaki-ng" is greyed out.
 - Capture cards are read by number through OpenCV's AVFoundation input (`--capture 0`). None has been tried yet.

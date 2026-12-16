@@ -12,6 +12,8 @@ out, so framegen/chiaki_tap.py hands each decoded frame to a StreamConverter, wh
   "hdr10" (HDR output, Experimental) frames stay HDR10 (PQ, BT.2020) as half floats through RIFE and the upscaler,
           and the window presents them through a 10-bit DXGI swap chain in HDR10 colour space (framegen/
           dxgi_present.py), for an HDR display with Windows' HDR on. Without one, run.py uses "sdr" instead.
+          On a Mac the window presents them through a Metal layer that macOS shows with EDR (framegen/
+          edr_present.py), for a display with High Dynamic Range on in System Settings, or a Mac's own XDR display.
 
 Frame formats (what the pipeline carries, on the GPU):
   sdr8  HxWx3 uint8 BGR, 0..255: the usual frames (BT.709 gamma)

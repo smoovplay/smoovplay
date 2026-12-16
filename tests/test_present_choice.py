@@ -20,6 +20,7 @@ def _window(monkeypatch, hdr_on, present="gl", fullscreen=True, overlay=None, dx
     monkeypatch.setattr(io, "windows_hdr_on", lambda: hdr_on)
     monkeypatch.setattr(io, "KEEP_HDR", True)
     monkeypatch.setattr(io, "FULLSCREEN_STYLE", "none")
+    monkeypatch.setattr(io, "EDR", False)  # Windows' way, wherever the tests run (the Mac's is in test_edr_present.py)
     return w, opened
 
 
