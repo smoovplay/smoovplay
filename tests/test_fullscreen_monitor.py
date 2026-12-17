@@ -57,3 +57,58 @@ def test_borderless_fullscreen_covers_the_windows_own_monitor():
     sink._set_borderless(True)
     assert sink.glfw.placed == (2560, 200, 1920, 1080)
     assert sink.windowed_pos == (2700, 300, 1600, 900)  # where F puts it back
+
+
+class _WaylandGlfw(_Glfw):
+    """The same two monitors on Wayland: the window's position reads as (0, 0), which says nothing."""
+    PLATFORM_WAYLAND = 393219
+
+    def __init__(self):
+        super().__init__((0, 0, 1600, 900))
+        self.fullscreened, self.shown = None, False
+
+    def get_platform(self):
+        return self.PLATFORM_WAYLAND
+
+    def get_window_monitor(self, win):
+        return None
+
+    def set_window_monitor(self, win, mon, x, y, w, h, hz):
+        self.fullscreened = (mon, w, h, hz)
+
+    def show_window(self, win):
+        self.shown = True
+
+    def swap_interval(self, n):
+        pass
+
+
+def _sink(glfw, picked):
+    sink = object.__new__(GLWindowSink)
+    sink.glfw, sink.win, sink._borderless, sink.windowed_pos = glfw, object(), False, None
+    sink.overlay_of, sink.fs_style, sink.dx = None, "none", None
+    sink.settings = SimpleNamespace(vsync=True)
+    sink.target_monitor = SimpleNamespace(x=RIGHT[1], y=RIGHT[2], width=RIGHT[3], height=RIGHT[4]) if picked else None
+    return sink
+
+
+def test_wayland_fullscreen_goes_to_the_monitor_picked_in_the_settings():
+    glfw = _WaylandGlfw()
+    sink = _sink(glfw, picked=True)
+    sink._set_fullscreen(True)
+    assert glfw.fullscreened == (RIGHT[0], 1920, 1080, 60)  # not the window's (0, 0), which is the left monitor
+    assert glfw.shown  # it opened hidden
+
+
+def test_wayland_without_a_pick_and_other_platforms_keep_their_fullscreen():
+    glfw = _WaylandGlfw()
+    sink = _sink(glfw, picked=False)
+    sink._set_borderless = lambda on: setattr(sink, "_borderless", on)
+    sink._set_fullscreen(True)
+    assert glfw.fullscreened is None and sink._borderless  # the borderless window, as before
+    glfw = _WaylandGlfw()
+    glfw.get_platform = lambda: 0x00060001  # Win32
+    sink = _sink(glfw, picked=True)
+    sink._set_borderless = lambda on: setattr(sink, "_borderless", on)
+    sink._set_fullscreen(True)
+    assert glfw.fullscreened is None and sink._borderless

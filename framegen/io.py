@@ -602,7 +602,8 @@ class GLWindowSink:
             glfw.default_window_hints()
             if overlay_of is None:
                 self.windowed_pos = self._place_on_monitor(self.win, ww, wh)
-                glfw.show_window(self.win)
+                if not (st.fullscreen and self._wayland_picked()):  # (else _set_fullscreen shows it, on the monitor)
+                    glfw.show_window(self.win)
             glfw.make_context_current(self.win)
         glfw.swap_interval(1 if st.vsync else 0)
         # Fullscreen stays up when another window takes the focus (a click on a second display, a notification), as
@@ -1206,7 +1207,8 @@ class GLWindowSink:
             self._overlay_at, self._overlay_check = None, 0.0
             self._follow()
             return
-        if self.fs_style == "borderless" or (self.dx is None and self.fs_style != "monitor"):
+        if not self._wayland_picked() and (
+                self.fs_style == "borderless" or (self.dx is None and self.fs_style != "monitor")):
             self._set_borderless(on)
             return
         if bool(glfw.get_window_monitor(win)) == on:
@@ -1216,12 +1218,22 @@ class GLWindowSink:
             x, y, ww, wh = self.windowed_pos or (80, 80, min(self.w, 1600), min(self.h, 900))
             glfw.set_window_monitor(win, None, x, y, ww, wh, 0)
         else:
-            self.windowed_pos = (*glfw.get_window_pos(win), *glfw.get_window_size(win))
-            mon = self._monitor_under_window()
+            if not self._wayland_picked():  # (there the window's place can't be read: keep the one it opened with)
+                self.windowed_pos = (*glfw.get_window_pos(win), *glfw.get_window_size(win))
+            mon = self._glfw_monitor() if self._wayland_picked() else self._monitor_under_window()
             mode = glfw.get_video_mode(mon)
             glfw.set_window_monitor(win, mon, 0, 0, mode.size.width, mode.size.height, mode.refresh_rate)
+            if self._wayland_picked():
+                glfw.show_window(win)  # (not shown yet: it opened straight into fullscreen)
         _say_if_slow("fullscreen " + ("on" if on else "off"), t0)
         glfw.swap_interval(1 if self.settings.vsync else 0)
+
+    def _wayland_picked(self) -> bool:
+        """On Wayland with a monitor chosen in the settings: a client can't place its window or read where it is, so
+        fullscreen goes to that monitor itself, as GLFW's fullscreen mode, and the window opens straight into it."""
+        glfw = self.glfw
+        return (getattr(self, "target_monitor", None) is not None and self.overlay_of is None
+                and hasattr(glfw, "get_platform") and glfw.get_platform() == getattr(glfw, "PLATFORM_WAYLAND", None))
 
     def _monitor_under_window(self):
         """Where fullscreen goes: the monitor the window is mostly on, so F fills the screen it was moved to rather
