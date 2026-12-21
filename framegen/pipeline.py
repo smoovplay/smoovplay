@@ -582,7 +582,9 @@ class Pipeline:
                     steady = settings.steady_hud
                     if hasattr(it, "set_steady"):
                         it.set_steady(STEADY_HUD_THRESHOLD if steady else 0.0)
-                    print(f"[pipeline] steady HUD {'ON' if steady else 'OFF'}")
+                        print(f"[pipeline] steady HUD {'ON' if steady else 'OFF'}")
+                    elif steady:
+                        print("[pipeline] steady HUD isn't available with this engine")
             t0 = time.perf_counter()
             extra0 = (st.quarter_shown, st.quarter_skipped)  # (for the frame log: this tick's extra frames)
             drain_gpu_events(sync=False)
