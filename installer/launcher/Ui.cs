@@ -1650,7 +1650,7 @@ namespace SmoovPlay
             bool on = interp != "false";
             Chip(chips, "\uEC4A", on ? hz + " fps" : "Frame generation off");
             Chip(chips, "\uE7B3", scaler == "vsr" ? "NVIDIA RTX VSR" : scaler == "bilinear" ? "Bilinear" : "AMD FSR 1");
-            Chip(chips, "\uE950", vfg ? "NVIDIA VFG" : engine == "trt" ? "TensorRT" : engine == "torch" ? "PyTorch" : "Engine: auto");
+            Chip(chips, "\uE950", vfg ? "NVIDIA VFG" : engine == "trt" ? "TensorRT" : engine == "torch" ? "PyTorch" : engine == "rifecpp" ? "rife.cpp" : "Engine: auto");
             if (source != null && source.Kind != "window" && settingSpecs != null)
             {
                 string mon = SettingText("monitor");

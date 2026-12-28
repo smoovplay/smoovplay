@@ -38,7 +38,8 @@ Downloaded by setup from their official sources (not distributed by SmoovPlay)
   PyAV (BSD, with FFmpeg under LGPL/GPL), ONNX (Apache 2.0), onnxscript (MIT), sounddevice (MIT, with
   PortAudio under its MIT-style licence; plays a capture card's sound), ONNX Runtime with DirectML
   (onnxruntime-directml, MIT, with Microsoft's DirectML library under its own licence; runs RIFE on AMD and Intel
-  cards), all from pypi.org, plus their dependencies.
+  cards), rife.cpp (rife-cpp, Apache 2.0, with RIFE 4.25 lite enhanced, weights fine-tuned from RIFE 4.25 lite, MIT;
+  an AI engine for any card), all from pypi.org, plus their dependencies.
 
 Downloaded only if you set it up, from NVIDIA (not distributed by SmoovPlay)
 -----------------------------------------------------------------------------
