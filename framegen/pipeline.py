@@ -365,6 +365,8 @@ class Stats:
 
 
 class Pipeline:
+    _cpu_frames = False  # the interpolator's frames are in the CPU's memory (DirectML)
+
     def __init__(self, interp: RifeInterpolator, detector: DuplicateDetector | None = None,
                  cut_threshold: float = 25.0) -> None:
         self.interp = interp
@@ -377,6 +379,7 @@ class Pipeline:
         if own is not None and own.device.type == "cpu" and dt == torch.uint8:
             # DirectML: its own frames are in the CPU's memory already, so nothing is copied on the way there and back
             self._in_pinned, self._out_pinned = own, interp.out_u8
+            self._cpu_frames = True
         else:
             self._in_pinned = torch.empty((h, w, 3), dtype=dt, pin_memory=pin)
             self._out_pinned = torch.empty((h, w, 3), dtype=dt, pin_memory=pin)
@@ -680,8 +683,10 @@ class Pipeline:
             def present(frame, text: str):
                 # Frame pacer: each present is due one gap after the previous one was *due*, so sleep overshoot and
                 # present time don't accumulate; when late it goes straight away and the schedule restarts from now.
+                # At 60 fps only for DirectML, whose in-between frame can take most of a tick: the game's own frame,
+                # ready a few ms after its tick begins, would replace it almost at once.
                 nonlocal next_due
-                if hz > 60:
+                if hz > 60 or (self._cpu_frames and enabled and not behind):
                     now = time.perf_counter()
                     if next_due > now:
                         time.sleep(next_due - now)

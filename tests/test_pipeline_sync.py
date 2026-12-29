@@ -213,7 +213,7 @@ class _GpuCostInterp(_DummyInterp):
         return super().interpolate(slot, t)
 
 
-@pytest.mark.parametrize("hz, gen_ms", [(90, 6.0), (120, 4.0)])
+@pytest.mark.parametrize("hz, gen_ms", [(90, 6.0), (120, 4.0), (60, 14.0)])
 def test_paced_frames_reach_the_screen_evenly(monkeypatch, hz, gen_ms):
     """#104: the pacer spaces presents by the CPU's clock, so a generated frame has to be finished on the GPU when
     it's timed. In 0.3.16 (#79) the pipeline no longer waited for it: the CPU ran ahead, every in-between frame
@@ -221,7 +221,8 @@ def test_paced_frames_reach_the_screen_evenly(monkeypatch, hz, gen_ms):
     reaches the screen once the GPU has done everything issued before its present (stream order), and the spacing
     must stay even. 0.3.16's code fails it: at 90 fps with 6 ms a frame, 19.4, 6.5 and 7.4 ms apart, over and over
     (each 30 fps frame up for 19 ms, each in-between frame for 7), with the FPS counter at 90; at 120 fps, 3.7 to
-    14.0 ms. With 2.5 ms a frame it's still 15.9, 6.9 and 10.6 at 90."""
+    14.0 ms. With 2.5 ms a frame it's still 15.9, 6.9 and 10.6 at 90.
+    At 60 fps only with frames in the CPU's memory (DirectML), where an in-between frame can take most of a tick."""
     import types
 
     import framegen.pipeline as pipeline_mod
@@ -254,7 +255,9 @@ def test_paced_frames_reach_the_screen_evenly(monkeypatch, hz, gen_ms):
 
     interp = _GpuCostInterp(gpu)
     interp.GEN_MS = gen_ms
-    st = _bare_pipeline(interp).run(
+    pipe = _bare_pipeline(interp)
+    pipe._cpu_frames = hz == 60
+    st = pipe.run(
         ticks(240), _ScreenSink(), label="RIFE",
         settings=Settings({"hz": hz, "even_out": False, "overlay": False, "interp": True}),
     )
