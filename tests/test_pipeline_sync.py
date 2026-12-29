@@ -4,6 +4,7 @@ interpolation timing."""
 import math
 import time
 
+import numpy as np
 import pytest
 import torch
 
@@ -333,3 +334,17 @@ def test_cuda_event_timing_and_a_wait_for_each_generated_frame(monkeypatch):
     assert all(math.isfinite(ms) and ms > 0.0 for ms in st.gpu_interp_ms), st.gpu_interp_ms
     assert len(st.proc_interp_ms) == st.actions["interp"]
     assert all(math.isfinite(ms) and ms >= 0.0 for ms in st.proc_interp_ms), st.proc_interp_ms
+
+
+@pytest.mark.parametrize("dtype, shared", [(torch.uint8, True), (torch.float16, False)])
+def test_frames_in_the_cpus_memory_arent_copied_twice(dtype, shared):
+    """DirectML's frames are in the CPU's memory: the pipeline writes the game's frame straight into its input and hands
+    its output to the window. Not with HDR, whose in_u8 is only a stand-in for the check."""
+    it = _DummyInterp(torch.device("cpu"))
+    it.frame_dtype = dtype
+    it.in_u8, it.out_u8 = (torch.zeros((8, 8, 3), dtype=torch.uint8) for _ in range(2))
+    p = Pipeline(it)
+    assert np.shares_memory(p._in_np, it.in_u8.numpy()) == shared
+    it.out_u8.fill_(9)
+    shown = p._generated(it.out_u8, gpu_out=False)
+    assert (shown == 9).all() and np.shares_memory(shown, it.out_u8.numpy()) == shared

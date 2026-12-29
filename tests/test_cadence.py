@@ -1,4 +1,6 @@
+import pytest
 import torch
+import torch.nn.functional as F
 
 from framegen.cadence import Action, CadenceScheduler, DuplicateDetector
 
@@ -96,3 +98,38 @@ def test_flat_frames_are_alike_and_flat_to_detail_is_not():
     detail = torch.rand((1, 3, 68, 120), generator=torch.Generator().manual_seed(3)) * 255
     assert cut_features(black, black.clone()).corr_dist == 0.0
     assert cut_features(black, detail).corr_dist == 1.0
+
+
+def _pooled(frame: torch.Tensor, block: int) -> torch.Tensor:
+    """The block means as on a graphics card."""
+    return F.avg_pool2d(frame.permute(2, 0, 1).unsqueeze(0).float(), block, ceil_mode=True)
+
+
+@pytest.mark.parametrize("h, w, block", [(1080, 1920, 16), (720, 1280, 16), (1440, 2560, 16), (101, 203, 16),
+                                         (8, 8, 16), (90, 70, 7)])
+def test_block_means_in_the_cpus_memory_are_the_graphics_cards(h, w, block):
+    g = torch.Generator().manual_seed(h)
+    det = DuplicateDetector(block=block)
+    for frame in (torch.randint(0, 256, (h, w, 3), dtype=torch.uint8, generator=g),
+                  torch.full((h, w, 3), 255, dtype=torch.uint8)):
+        assert torch.equal(det._block_means(frame), _pooled(frame, block))
+    padded = torch.randint(0, 256, (h, w + 5, 3), dtype=torch.uint8, generator=g)[:, :w]  # gaps between the lines
+    assert torch.equal(det._block_means(padded), _pooled(padded, block))
+
+
+@pytest.mark.parametrize("kw", [{}, {"reference": "new"}, {"learn": True}])
+def test_the_check_in_the_cpus_memory_says_the_same(monkeypatch, kw):
+    """A 30 fps game with noise on every frame, dark and bright shots, a cut and a still stretch: every number."""
+    g = torch.Generator().manual_seed(5)
+    shots = [torch.randint(0, 256, (400, 700, 3), dtype=torch.uint8, generator=g),
+             _dark_scene(1)[:400, :700], _dark_scene(2)[:400, :700]]
+    frames = []
+    for i in range(90):
+        x = shots[i // 30].roll(0 if 20 < i < 28 else i // 2 * 3, 1).int()
+        frames.append((x + torch.randint(-2, 3, x.shape, generator=g)).clamp(0, 255).to(torch.uint8))
+    det = DuplicateDetector(**kw)
+    ours = [det.update(f) for f in frames]
+    monkeypatch.setattr(DuplicateDetector, "_block_means", lambda self, frame: _pooled(frame, self.block))
+    det = DuplicateDetector(**kw)
+    assert ours == [det.update(f) for f in frames]
+    assert {d.is_new for d in ours} == {True, False}
