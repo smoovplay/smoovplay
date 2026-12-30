@@ -169,15 +169,17 @@ SPECS: tuple[Spec, ...] = (
               "often there's no visible difference. If a small, fast object ever flickers, turn it off.",
          impact={"picture": "Steadier HUD in some games; in others, slightly worse elsewhere.",
                  "speed": "About 0.5 ms more work per real frame, and a little more delay."}),
-    Spec("engine", "AI engine", ("auto", "trt", "torch"), "auto",
-         {"auto": "Auto", "trt": "TensorRT", "torch": "PyTorch"}, live=False, group="Smoothness", applies=("model", ("4.22.lite",)),
+    Spec("engine", "AI engine", ("auto", "trt", "torch", "rifecpp"), "auto",
+         {"auto": "Auto", "trt": "TensorRT", "torch": "PyTorch", "rifecpp": "rife.cpp (Experimental)"}, live=False,
+         group="Smoothness", applies=("model", ("4.22.lite",)),
          hints={"auto": "The faster one for your settings. Recommended.",
                 "trt": "Fastest at full motion detail. Its first start on a graphics card takes a minute or two.",
-                "torch": "Starts at once. Fastest at half motion detail."},
-         help="The software that runs the AI model on your graphics card. Both draw the same frames; only the "
-              "speed differs. Auto uses TensorRT at full motion detail, where it's about 12% faster, and PyTorch "
-              "at half, where PyTorch is faster. Only used with RIFE.",
-         impact={"picture": "None: both draw the same frames.",
+                "torch": "Starts at once. Fastest at half motion detail.",
+                "rifecpp": "For any card, NVIDIA, AMD or Intel. Starts at once. Its model works on a smaller input."},
+         help="The software that runs the AI model on your graphics card. TensorRT and PyTorch draw the same "
+              "frames; only the speed differs. Auto uses TensorRT at full motion detail, where it's about 12% "
+              "faster, and PyTorch at half, where PyTorch is faster. Only used with RIFE.",
+         impact={"picture": "None between TensorRT and PyTorch. rife.cpp has its own model, RIFE 4.25 lite enhanced.",
                  "speed": "TensorRT is about 12% faster at full motion detail, PyTorch at half."}),
     Spec("motion", "Motion detail", ("auto", "full", "half"), "auto",
          {"auto": "Auto", "full": "Full", "half": "Half"}, live=False, group="Smoothness", applies=("model", ("4.22.lite",)),

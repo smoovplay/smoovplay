@@ -29,6 +29,16 @@ py -3.12 -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
+On any card with Vulkan 1.3, NVIDIA, AMD or Intel, `--engine rifecpp` runs RIFE through
+[rife.cpp](https://github.com/playeriv65/rife.cpp), after `.venv\Scripts\python -m pip install rife-cpp` (Experimental,
+off by default). There is no engine to build. Its model, RIFE 4.25 lite enhanced, is fine-tuned from RIFE 4.25 lite to work
+on a smaller input, for example 720 or 360 lines instead of 1080, and scales the optical flow back up at the end; the
+frame itself keeps all its lines. At the start it takes the best of four such levels with which a whole tick fits the
+display rate on this PC, or a fast one if none does; the log and the numbers (S) say which. On an NVIDIA card (RTX 20
+and newer) it uses rife.cpp's CUDA kernels, so frames stay on the card. If it can't start, Auto's engine runs and the
+log says why. `scripts\check_rifecpp.py` times it beside the other engines and saves frames to
+look at.
+
 RIFE weights download automatically into `models/` on first run. To build the installer and launcher, see
 [installer/README.md](../installer/README.md); to build the patched chiaki-ng, see [chiaki_tap/README.md](../chiaki_tap/README.md).
 
@@ -161,7 +171,7 @@ made-up PCs.
 | Looks in clips | Off / On (the look in saved instant replays too; only SmoovPlay's half of a before & after video) | live |
 | Interpolation model | RIFE 4.22 lite / NVIDIA VFG (RTX 40 and 50 series, optional download, see below) | **restart** |
 | VFG quality | Low / Medium / High (NVIDIA VFG only) | **restart** |
-| AI engine | Auto (TensorRT at full motion detail, PyTorch at half: the faster for each) / TensorRT / PyTorch (RIFE only) | **restart** |
+| AI engine | Auto (TensorRT at full motion detail, PyTorch at half: the faster for each) / TensorRT / PyTorch / rife.cpp (any card, Experimental) (RIFE only) | **restart** |
 | Motion detail | Auto / Full / Half (RIFE only) | **restart** |
 
 Settings marked *restart* are saved at once. The menu and the Settings page then show **Restart now**, which

@@ -64,6 +64,7 @@ os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 import cv2
 import torch
 
+from framegen import rifecpp
 from framegen.interpolator import MODELS, RifeInterpolator
 from framegen.io import (TICK, CaptureSource, FileSink, FileSource, GLWindowSink, MultiSink, Ps5SimSource,
                          WindowSink)
@@ -143,9 +144,10 @@ def write_results(path: str, sessions: list, size: str, settings: Settings) -> b
             lines += ["", head + f"NVIDIA VFG, quality {BY_KEY['vfg_quality'].name(cfg['vfg_quality'])}"]
             lines += st.results(full_motion=False)  # no motion detail setting: the advice suggests a lower rate
             continue
-        engine = "TensorRT" if cfg["engine"] == "trt" else "PyTorch"
+        engine = {"trt": "TensorRT", "rifecpp": "rife.cpp (Experimental)"}.get(cfg["engine"], "PyTorch")
+        model = rifecpp.MODEL if cfg["engine"] == "rifecpp" else cfg["model"]
         motion = {1.0: "Full", 0.5: "Half", 0.25: "Quarter"}.get(cfg["motion"], f"{cfg['motion']:g}x")
-        lines += ["", head + f"{engine}, motion detail {motion}, RIFE {cfg['model']}"]
+        lines += ["", head + f"{engine}, motion detail {motion}, RIFE {model}"]
         lines += st.results(full_motion=cfg["motion"] >= 1)
     try:
         out = Path(path)
@@ -269,6 +271,21 @@ def frame_log(results: str | None) -> str | None:
     return str(path)
 
 
+def engine_of(wanted: str, scale: float, dml: bool, has_trt: bool, rifecpp: bool) -> str:
+    """What the AI engine setting runs for RIFE. dml: neither CUDA nor a Mac here; rifecpp: rife.cpp can start.
+    Where it can't, Auto's engine runs."""
+    from framegen.trt import auto_engine
+    if wanted == "rifecpp":
+        if rifecpp:
+            return "rifecpp"
+        wanted = "auto"
+    if dml:
+        return "dml"
+    if not has_trt:
+        return "torch"
+    return auto_engine(scale) if wanted == "auto" else wanted
+
+
 def close_interp(interp) -> None:
     """Frees what an interpolator holds outside PyTorch (NVIDIA VFG's effect, framegen/vfg.py), when a session ends
     or restarts. The others have nothing to close."""
@@ -349,10 +366,11 @@ def main() -> int:
                     help="NVIDIA VFG's quality mode (default: the saved setting, medium)")
     ap.add_argument("--scale", type=float, default=None, help="flow resolution scale (default 1.0, 0.5 above 1440p)")
     ap.add_argument("--fp32", action="store_true")
-    ap.add_argument("--engine", choices=["auto", "trt", "torch"], default=None,
+    ap.add_argument("--engine", choices=["auto", "trt", "torch", "rifecpp"], default=None,
                     help="run the flow network with TensorRT (engine built once per resolution, cached in models/trt) "
                          "or PyTorch; auto = TensorRT at full motion detail if installed, PyTorch at half (faster "
-                         "there). Default: the saved setting (auto)")
+                         "there). rifecpp: rife.cpp, on any NVIDIA, AMD or Intel card (Experimental). "
+                         "Default: the saved setting (auto)")
     ap.add_argument("--trt", action="store_true", help="same as --engine trt")
     ap.add_argument("--no-graph", action="store_true", help="disable CUDA graphs")
     ap.add_argument("--dup-threshold", type=float, default=2.0)
@@ -564,10 +582,14 @@ def main() -> int:
                           "Use HDR), so HDR is shown in SDR")
     hdr10 = [hdr_out == "pq16"]
 
-    from framegen.trt import auto_engine, trt_available
+    from framegen.trt import trt_available
     has_trt = trt_available()
     if settings.engine == "trt" and not has_trt:
         print("[run] TensorRT isn't installed (see framegen/trt.py); using PyTorch")
+    # Why rife.cpp can't be used, or None if it can; a failed start sets it too
+    rifecpp_why = ["not on a Mac" if mac_mode else rifecpp.unavailable_reason()]
+    if settings.engine == "rifecpp" and rifecpp_why[0]:
+        print(f"[run] rife.cpp can't run: {rifecpp_why[0]}; using Auto's")
     vfg_why = [vfg_unavailable()]  # why NVIDIA VFG can't be used ("" if it can); a failed start sets it too
     rife = BY_KEY["model"].default
     if settings.model == "vfg" and vfg_why[0]:
@@ -601,11 +623,7 @@ def main() -> int:
             # half's is at 1080p).
             scale = {"full": 1.0, "half": 0.5}.get(settings.motion) or auto_scale(
                 src.w, src.h, settings.hz, card_full_ms, card_share)
-        engine = auto_engine(scale) if settings.engine == "auto" else settings.engine
-        if dml_mode:
-            engine = "dml"
-        elif mac_mode or not has_trt:
-            engine = "torch"
+        engine = engine_of(settings.engine, scale, dml_mode, has_trt and not mac_mode, not rifecpp_why[0])
         model = test_model or settings.model
         return {"engine": engine, "motion": scale, "model": BY_KEY["model"].default if model == "vfg" else model}
 
@@ -624,15 +642,25 @@ def main() -> int:
         if cfg["engine"] == "dml":
             from framegen.dml import DmlInterpolator
             return DmlInterpolator(src.w, src.h, cfg["model"], cfg["motion"])
+        if cfg["engine"] == "rifecpp":
+            from framegen.rifecpp import RifeCppInterpolator
+            return RifeCppInterpolator(src.w, src.h, cfg["motion"], settings.hz, hdr=hdr10[0])
         return RifeInterpolator(src.w, src.h, cfg["model"], cfg["motion"], fp16=not a.fp32, cuda_graph=not a.no_graph,
                                 backend=cfg["engine"], hdr=hdr10[0])
 
     def build_or_rife(cfg: dict, busy=lambda fn, text: fn()):
-        """build(cfg); if NVIDIA VFG fails to start (e.g. a broken install or driver), RIFE instead, so play goes on.
+        """build(cfg); if NVIDIA VFG fails to start (e.g. a broken install or driver), RIFE instead, and if rife.cpp
+        does, Auto's, so play goes on.
         Returns (cfg, interpolator)."""
         try:
             return cfg, busy(lambda: build(cfg), "Starting NVIDIA VFG" if cfg["model"] == "vfg" else None)
         except Exception as e:  # noqa: BLE001
+            if cfg.get("engine") == "rifecpp":
+                rifecpp_why[0] = f"it couldn't start: {str(e)[:200]}"
+                model_rows()
+                cfg = session_config()
+                print(f"[run] rife.cpp can't run: {rifecpp_why[0]}; using {describe(cfg)}")
+                return cfg, busy(lambda: build(cfg), "Starting the Auto engine")
             if cfg["model"] != "vfg":
                 raise
             vfg_why[0] = f"NVIDIA VFG couldn't start: {str(e)[:200]}"
@@ -647,6 +675,8 @@ def main() -> int:
             return f"NVIDIA VFG quality={cfg['vfg_quality']}"
         if cfg["engine"] == "dml":
             return f"RIFE {cfg['model']} scale={cfg['motion']}  DirectML"
+        if cfg["engine"] == "rifecpp":
+            return f"RIFE {rifecpp.MODEL} scale={cfg['motion']}  rife.cpp ({rifecpp.kernels()} kernels)"
         engine = "TensorRT" if cfg["engine"] == "trt" else "PyTorch + Metal kernels" if mac_mode else "PyTorch"
         return (f"RIFE {cfg['model']} scale={cfg['motion']} {'fp32' if a.fp32 else 'fp16'} "
                 f"graphs={'off' if a.no_graph or mac_mode else 'on'}  {engine}")
@@ -656,14 +686,22 @@ def main() -> int:
         if cfg["model"] == "vfg":
             return f"VFG {cfg['vfg_quality']}{hdr_tag}"
         engine = {"trt": " TRT", "dml": " DML"}.get(cfg["engine"], " Metal" if mac_mode else "")
-        return f"RIFE {cfg['model']}{engine}{' half' if cfg['motion'] < 1 else ''}{hdr_tag}"
+        model = cfg["model"]
+        if cfg["engine"] == "rifecpp":  # its own model, and the level chosen at the start
+            model, engine = rifecpp.MODEL, f" rife.cpp {interp.level}"
+        return f"RIFE {model}{engine}{' half' if cfg['motion'] < 1 else ''}{hdr_tag}"
 
     window = None
 
+    def engines() -> tuple:
+        """The AI engines that can be picked here."""
+        return (("auto",) if dml_mode else ("auto", "trt", "torch") if has_trt else ("auto", "torch")) + (
+            () if rifecpp_why[0] else ("rifecpp",))
+
     def model_rows(key: str = "model") -> None:
-        """Grey out the rows the chosen model doesn't use (the window's menu and the launcher's Settings page)."""
+        """Grey out the rows the chosen model or engine doesn't use (the window's menu, the launcher's Settings page)."""
         rows = getattr(window, "unavailable", None)
-        if key not in ("model", "vfg_quality") or rows is None:
+        if key not in ("model", "vfg_quality", "engine") or rows is None:
             return
         rows.clear()
         rows.update(unavailable)
@@ -672,8 +710,11 @@ def main() -> int:
                 rows.setdefault(k, "Not used with NVIDIA VFG.")
         else:
             rows.setdefault("vfg_quality", vfg_why[0] or "Only used with NVIDIA VFG.")
+            if settings.engine == "rifecpp" and not rifecpp_why[0]:
+                rows.setdefault("steady_hud", "Not with rife.cpp yet.")
         if hasattr(window, "choices"):
             window.choices["model"] = tuple(m for m in BY_KEY["model"].choices if m != "vfg" or not vfg_why[0])
+            window.choices["engine"] = engines()
 
     cfg = session_config()
     print(f"[run] {src.w}x{src.h}  {describe(cfg)}  output {settings.hz} Hz")
@@ -703,10 +744,11 @@ def main() -> int:
     if test_model:
         unavailable["model"] = f"RIFE {test_model}, set by --model on the command line, for testing."
     if dml_mode:
-        unavailable["engine"] = "Without an NVIDIA card, RIFE runs through DirectML (Experimental)."
+        if rifecpp_why[0]:
+            unavailable["engine"] = "Without an NVIDIA card, RIFE runs through DirectML (Experimental)."
         unavailable["steady_hud"] = "Not with DirectML yet."
         unavailable.setdefault("model", "NVIDIA VFG needs an NVIDIA RTX card.")
-    choices = {"engine": ("auto", "trt", "torch") if has_trt else ("auto", "torch"),
+    choices = {"engine": engines(),
                "model": tuple(m for m in BY_KEY["model"].choices if m != "vfg" or not vfg_why[0])}
     from framegen.settings import system_limits
     for key, why_not in system_limits().items():  # e.g. HDR output without Windows' HDR on

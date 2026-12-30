@@ -10,4 +10,5 @@ av
 sounddevice
 # TensorRT engines (optional): tensorrt-cu12, onnx, onnxscript; see installer/requirements-runtime.txt
 # AMD / Intel cards (DirectML, Experimental): onnxruntime-directml, onnx
+# Any card (rife.cpp, Experimental): rife-cpp
 pytest

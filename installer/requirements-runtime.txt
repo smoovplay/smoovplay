@@ -12,6 +12,8 @@ av==19.0.2
 sounddevice==0.5.6
 # DirectML: RIFE on AMD and Intel cards, which have no CUDA (framegen/dml.py, Experimental). Unused on NVIDIA.
 onnxruntime-directml==1.24.4
+# rife.cpp: an AI engine for any card, NVIDIA, AMD or Intel (framegen/rifecpp.py, Experimental, off by default).
+rife-cpp==0.2.1
 # TensorRT (optional at run time: without it the PyTorch engine is used); onnx/onnxscript build its engines.
 tensorrt-cu12==11.4.0.106
 onnx==1.23.2
