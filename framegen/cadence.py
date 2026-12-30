@@ -25,6 +25,8 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 
+import cv2
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -117,6 +119,7 @@ class DuplicateDetector:
         self.learn = learn
         self._means: deque = deque(maxlen=self.LEARN_N)
         self._prev: torch.Tensor | None = None
+        self._lines: np.ndarray | None = None  # see _block_means
         self._calls: deque = deque(maxlen=self.RHYTHM_N)  # the last calls, oldest first
         self.rhythm: tuple[int, int] | None = None  # (period, where the next new frame falls in it), once steady
         self.held = 0
@@ -157,10 +160,30 @@ class DuplicateDetector:
                     break
         return is_new
 
+    def _block_means(self, frame_u8: torch.Tensor) -> torch.Tensor:
+        """The mean of each block x block square of an HxWx3 frame, as (1, 3, rows, columns). Squares cut off by the
+        right or bottom edge count the pixels they have."""
+        n = self.block
+        if frame_u8.device.type != "cpu" or frame_u8.dtype != torch.uint8:
+            return F.avg_pool2d(frame_u8.permute(2, 0, 1).unsqueeze(0).float(), n, ceil_mode=True)
+        # In the CPU's memory (DirectML) that took 6 to 8 ms of each tick at 1080p. The same means, to the last bit, in
+        # about 1.5: OpenCV adds up the lines of each row of squares, then the pixels along them are added.
+        frame = frame_u8.numpy()
+        h, w, _ = frame.shape
+        rows, cols = -(-h // n), -(-w // n)
+        if self._lines is None or self._lines.shape != (rows, cols * n, 3):
+            self._lines = np.empty((rows, cols * n, 3), np.float32)  # kept: new memory each tick costs as much again
+        self._lines.fill(0)
+        for i in range(min(n, h)):
+            part = frame[i::n]
+            cv2.accumulate(part, self._lines[:len(part), :w])
+        sums = self._lines.reshape(rows, cols, n * 3) @ np.tile(np.eye(3, dtype=np.float32), (n, 1))
+        pixels = np.minimum(n, h - np.arange(0, h, n))[:, None] * np.minimum(n, w - np.arange(0, w, n))
+        return torch.from_numpy(sums / pixels[..., None].astype(np.float32)).permute(2, 0, 1).unsqueeze(0).contiguous()
+
     @torch.no_grad()
     def update(self, frame_u8: torch.Tensor) -> FrameDiff:
-        x = frame_u8.permute(2, 0, 1).unsqueeze(0).float()
-        small = F.avg_pool2d(x, self.block, ceil_mode=True)
+        small = self._block_means(frame_u8)
         if self._prev is None:
             self._prev = small
             return FrameDiff(True, float("inf"), float("inf"))
